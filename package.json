@@ -1,0 +1,13 @@
+{
+  "name": "aegisub-web",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "scripts": {
+    "serve": "python3 scripts/serve.py",
+    "test": "[ -f tests/media/large.mkv ] || ./scripts/make-test-media.sh; playwright test"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.66.1"
+  }
+}

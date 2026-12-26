@@ -1,0 +1,12 @@
+# For Cloudflare; other servers need the same headers in their own way
+/*
+  Cross-Origin-Opener-Policy: same-origin
+  Cross-Origin-Embedder-Policy: require-corp
+  X-Content-Type-Options: nosniff
+/v/*
+  Cache-Control: public, max-age=31536000, immutable
+# This type is only there because Cloudflare doesn't compress others
+/v/*/data.data
+  Content-Type: text/plain
+/v/*/icudt67l.dat
+  Content-Type: text/plain

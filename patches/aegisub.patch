@@ -1,0 +1,1395 @@
+diff --git a/libaegisub/audio/provider_ram.cpp b/libaegisub/audio/provider_ram.cpp
+index d3695244d..a7d5d5ac5 100644
+--- a/libaegisub/audio/provider_ram.cpp
++++ b/libaegisub/audio/provider_ram.cpp
+@@ -24,7 +24,11 @@
+ namespace {
+ using namespace agi;
+ 
++#ifdef __EMSCRIPTEN__
++#define CacheBits 20 // larger blocks take up twice the memory there
++#else
+ #define CacheBits 22
++#endif
+ #define CacheBlockSize (1 << CacheBits)
+ 
+ class RAMAudioProvider final : public AudioProviderWrapper<> {
+@@ -49,6 +53,10 @@ public:
+ 		decoded_sample_frames = 0;
+ 
+ 		try {
++#ifdef __EMSCRIPTEN__
++			// Of the 4 GB there are. Using up all of it ends the program instead of throwing this.
++			if (num_sample_frames * source->GetChannels() * source->GetBytesPerSample() > 3LL << 30) throw std::bad_alloc();
++#endif
+ 			blockcache.resize((source->GetNumSampleFrames() + sample_frames_per_block - 1) / sample_frames_per_block);
+ 		}
+ 		catch (std::bad_alloc const&) {
+diff --git a/libaegisub/common/dispatch.cpp b/libaegisub/common/dispatch.cpp
+index ebb9fc769..3edd435cc 100644
+--- a/libaegisub/common/dispatch.cpp
++++ b/libaegisub/common/dispatch.cpp
+@@ -80,7 +80,11 @@ void Init(std::function<void (Thunk)>&& invoke_main) {
+ 	::service = &thread_pool.io_context;
+ 	::invoke_main = invoke_main;
+ 
++#ifdef __EMSCRIPTEN__
++	thread_pool.threads.reserve(4); // each takes several MB
++#else
+ 	thread_pool.threads.reserve(std::max<unsigned>(4, std::thread::hardware_concurrency()));
++#endif
+ 	for (size_t i = 0; i < thread_pool.threads.capacity(); ++i) {
+ 		thread_pool.threads.emplace_back([]{
+ 			++threads_running;
+diff --git a/libaegisub/lua/modules.cpp b/libaegisub/lua/modules.cpp
+index 7d93c29d1..b0e08df30 100644
+--- a/libaegisub/lua/modules.cpp
++++ b/libaegisub/lua/modules.cpp
+@@ -19,6 +19,10 @@
+ #include "libaegisub/lua/ffi.h"
+ #include "libaegisub/lua/utils.h"
+ 
++#ifdef __EMSCRIPTEN__
++#include "web/lua_ffi.h"
++#endif
++
+ extern "C" int luaopen_luabins(lua_State *L);
+ extern "C" int luaopen_re_impl(lua_State *L);
+ extern "C" int luaopen_unicode_impl(lua_State *L);
+@@ -41,6 +45,9 @@ int wrap_luaopen_luabins(lua_State *L) {
+ 
+ void preload_modules(lua_State *L) {
+ 	luaL_openlibs(L);
++#ifdef __EMSCRIPTEN__
++	open_luajit_compat(L);
++#endif
+ 
+ 	lua_getglobal(L, "package");
+ 	lua_getfield(L, -1, "preload");
+diff --git a/libaegisub/meson.build b/libaegisub/meson.build
+index 9663facc7..6e57637fc 100644
+--- a/libaegisub/meson.build
++++ b/libaegisub/meson.build
+@@ -83,10 +83,14 @@ else
+     ]
+ endif
+ 
++if host_machine.system() == 'emscripten'
++    libaegisub_src += ['../src/web/lua_ffi.cpp', '../src/web/lua_fonts.cpp', '../src/web/native_libs.cpp']
++endif
++
+ libaegisub_cpp_pch = ['include/lagi_pre.h']
+ libaegisub_c_pch = ['include/lagi_pre_c.h']
+ 
+-libaegisub_inc = include_directories('include')
++libaegisub_inc = include_directories('include', '../src')
+ 
+ libaegisub = static_library('aegisub', libaegisub_src, aegisub_order_dep,
+                             c_args: aegisub_defines,
+diff --git a/meson.build b/meson.build
+index c039bbb93..0cd35f63c 100644
+--- a/meson.build
++++ b/meson.build
+@@ -63,7 +63,9 @@ if host_machine.system() == 'windows'
+ else
+     # luajit's external frame unwinding requires requires all C code that can be called from lua
+     # to be compiled with -funwind-tables or -fexceptions .
+-    add_global_arguments(cc.get_supported_arguments(['-fexceptions']), language: ['c'])
++    if host_machine.system() != 'emscripten'
++        add_global_arguments(cc.get_supported_arguments(['-fexceptions']), language: ['c'])
++    endif
+ endif
+ 
+ if host_machine.system() == 'windows'
+@@ -132,6 +134,13 @@ if host_machine.system() == 'darwin'
+     # meson neither supports objcpp_std nor inherits cpp_std https://github.com/mesonbuild/meson/issues/5495
+     add_project_arguments('-std=c++20', language: 'objcpp')
+ elif host_machine.system() != 'windows'
++    if host_machine.system() == 'emscripten'
++        # Boost and Aegisub have brace initializers which narrow with a 32 bit size_t
++        add_project_arguments('-Wno-c++11-narrowing', language: 'cpp')
++        # Always installed to the same place in the virtual filesystem
++        conf.set_quoted('P_DATA', '/usr/share/aegisub')
++        conf.set_quoted('P_LOCALE', '/usr/share/locale')
++    endif
+     conf.set('WITH_FONTCONFIG', 1)
+     deps += dependency('fontconfig')
+ endif
+@@ -160,7 +169,9 @@ endif
+ 
+ use_bundled_boost = force_all_fallbacks or force_fallback_for.contains('boost')
+ 
+-if not use_bundled_boost
++if host_machine.system() == 'emscripten'
++    boost_dep = dependency('aegisub-boost')
++elif not use_bundled_boost
+     boost_dep = dependency('boost', version: '>=1.70.0',
+                             modules: boost_modules,
+                             required: false,
+@@ -453,6 +464,10 @@ if get_option('enable_update_checker')
+     deps += dependency('libcurl', allow_fallback: true, default_options: curl_options)
+ endif
+ 
++if host_machine.system() == 'emscripten'
++    luajit = dependency('aegisub-lua') # plain Lua 5.1 and luabins
++    deps += luajit
++else
+ luajit = dependency('luajit', version: '>=2.0.0', required: get_option('system_luajit'),
+                     allow_fallback: false, method: 'pkg-config')
+ if luajit.found() and luajit.type_name() != 'internal'
+@@ -482,9 +497,12 @@ if luajit.type_name() == 'internal'
+ endif
+ 
+ deps += subproject('luabins').get_variable('luabins_dep')
++endif
+ 
+ dep_gl = dependency('gl', required: false)
+-if not dep_gl.found()
++if host_machine.system() == 'emscripten'
++    dep_gl = declare_dependency() # src/web/gl1.cpp
++elif not dep_gl.found()
+     if host_machine.system() == 'windows'
+         dep_gl = cc.find_library('opengl32', required: false)
+     else
+@@ -559,7 +577,9 @@ endif
+ 
+ subdir('automation')
+ subdir('libaegisub')
+-subdir('packages')
++if host_machine.system() != 'emscripten'
++    subdir('packages')
++endif
+ subdir('po')
+ subdir('src')
+ if get_option('tests')
+@@ -578,6 +598,29 @@ if host_machine.system() == 'windows'
+     link_depends += manifest_file
+ endif
+ 
++if host_machine.system() == 'emscripten'
++    # Which JavaScript entry points may suspend is listed in src/web/scheduler.js too
++    promising = ['main', 'wx_dom_event', 'wx_dom_mouse', 'wx_window_close', 'wx_window_move', 'wx_window_resize',
++                 'ProcessEvents', 'wxWasmMailboxTick', 'wxWasmTopLevelTick', 'wxWasmJobTick']
++    link_args += [
++        '-O2', '-sJSPI', '-sJSPI_EXPORTS=' + ','.join(promising),
++        '-sWASMFS', '-sFORCE_FILESYSTEM',
++        '-sINITIAL_MEMORY=256MB', '-sALLOW_MEMORY_GROWTH', '-sMAXIMUM_MEMORY=4GB',
++        '-sSTACK_SIZE=4MB', '-sDEFAULT_PTHREAD_STACK_SIZE=2MB',
++        # Blocking the main thread on a worker which hasn't started yet deadlocks, so start some up front (see threads.js)
++        '-sPTHREAD_POOL_SIZE=8', '-sPTHREAD_POOL_SIZE_STRICT=0',
++        '--emit-symbol-map', '-sMALLOC=mimalloc', '-sENVIRONMENT=web,worker', '-sEXIT_RUNTIME=0',
++        '-sEXPORTED_RUNTIME_METHODS=FS,ENV,callMain,ccall,HEAPU8,HEAP8,HEAP32,HEAPU32,UTF8ToString,stackSave,stackRestore',
++        '-sEXPORTED_FUNCTIONS=_main,_malloc,_free',
++        '-sALLOW_TABLE_GROWTH', # libffi adds functions for callbacks into Lua
++        '-sDEFAULT_LIBRARY_FUNCS_TO_INCLUDE=$stringToNewUTF8,$lengthBytesUTF8,$stringToUTF8',
++    ]
++    foreach js : ['src/web/scheduler.js', 'src/web/threads.js', '../wxwidgets/build/wasm/wx.js', '../wxwidgets/build/wasm/wx-dom.js', 'src/web/blob_file.js', 'src/web/files.js', 'src/web/fonts.js', 'src/web/text_input.js', 'src/web/scripts.js']
++        link_args += ['--pre-js', meson.project_source_root() / js]
++        link_depends += files(js)
++    endforeach
++endif
++
+ aegisub = executable('aegisub', aegisub_src, version_h, libresrc_headers, aegisub_order_dep,
+                      c_args: aegisub_defines,
+                      cpp_args: aegisub_defines,
+diff --git a/meson_options.txt b/meson_options.txt
+index a6c6287e9..a01ca7d81 100644
+--- a/meson_options.txt
++++ b/meson_options.txt
+@@ -30,3 +30,5 @@ option('build_osx_bundle', type: 'boolean', value: false, description: 'Package
+ option('macos_deployment_target', type: 'string', value: '13.0', description: 'Minimum supported macOS version')
+ 
+ option('tests', type: 'boolean', value: true, description: 'Build tests')
++
++option('wasmfs_include', type: 'string', value: '', description: 'Path to the sources of WasmFS in the Emscripten SDK')
+diff --git a/src/audio_box.cpp b/src/audio_box.cpp
+index 08fe03540..e414f2e24 100644
+--- a/src/audio_box.cpp
++++ b/src/audio_box.cpp
+@@ -41,7 +41,9 @@
+ #include "toggle_bitmap.h"
+ #include "utils.h"
+ 
++#include <algorithm>
+ #include <cmath>
++#include <wx/gdicmn.h>
+ #include <wx/panel.h>
+ #include <wx/slider.h>
+ #include <wx/scrolbar.h>
+@@ -56,6 +58,13 @@ enum {
+ 	Audio_Volume
+ };
+ 
++#ifdef __EMSCRIPTEN__
++/// Leaves room for the edit box and some of the grid. The page can't be made larger to get them back.
++static int MaxHeight() {
++	return std::max(100, wxGetDisplaySize().GetHeight() - 300);
++}
++#endif
++
+ AudioBox::AudioBox(wxWindow *parent, agi::Context *context)
+ : wxSashWindow(parent, -1, wxDefaultPosition, wxDefaultSize, wxSW_3D | wxCLIP_CHILDREN)
+ , controller(context->audioController.get())
+@@ -111,7 +120,11 @@ AudioBox::AudioBox(wxWindow *parent, agi::Context *context)
+ 	wxSizer *audioSashSizer = new wxBoxSizer(wxHORIZONTAL);
+ 	audioSashSizer->Add(panel, 1, wxEXPAND);
+ 	SetSizerAndFit(audioSashSizer);
++#ifdef __EMSCRIPTEN__
++	SetMinSize(wxSize(-1, std::min<int>(OPT_GET("Audio/Display Height")->GetInt(), MaxHeight())));
++#else
+ 	SetMinSize(wxSize(-1, OPT_GET("Audio/Display Height")->GetInt()));
++#endif
+ 	SetMinimumSizeY(panel->GetSize().GetHeight());
+ 
+ 	audioDisplay->Bind(wxEVT_MOUSEWHEEL, &AudioBox::OnMouseWheel, this);
+@@ -153,7 +166,11 @@ void AudioBox::OnSashDrag(wxSashEvent &event) {
+ 	if (event.GetDragStatus() == wxSASH_STATUS_OUT_OF_RANGE)
+ 		return;
+ 
++#ifdef __EMSCRIPTEN__
++	int new_height = std::min(event.GetDragRect().GetHeight(), MaxHeight());
++#else
+ 	int new_height = std::min(event.GetDragRect().GetHeight(), GetParent()->GetSize().GetHeight() - 1);
++#endif
+ 
+ 	SetMinSize(wxSize(-1, new_height));
+ 	GetParent()->Layout();
+diff --git a/src/audio_display.cpp b/src/audio_display.cpp
+index 5c24060be..c013c27b4 100644
+--- a/src/audio_display.cpp
++++ b/src/audio_display.cpp
+@@ -849,7 +849,11 @@ void AudioDisplay::OnPaint(wxPaintEvent&)
+ 
+ 		if (audio_bounds.Intersects(updrect))
+ 		{
++#ifdef __EMSCRIPTEN__
++			wxDC& gcdc = dc;	// Every DC supports alpha, and there is no wxGraphicsContext
++#else
+ 			wxGCDC gcdc(dc);	// Markers may use alpha, which needs a GCDC
++#endif
+ 			TimeRange updtime(
+ 				std::max(0, TimeFromRelativeX(updrect.x - foot_size)),
+ 				std::max(0, TimeFromRelativeX(updrect.x + updrect.width + foot_size)));
+diff --git a/src/audio_player.cpp b/src/audio_player.cpp
+index 4f29fc1ad..b7f58bda5 100644
+--- a/src/audio_player.cpp
++++ b/src/audio_player.cpp
+@@ -43,6 +43,7 @@ std::unique_ptr<AudioPlayer> CreateOpenALPlayer(agi::AudioProvider *providers, w
+ std::unique_ptr<AudioPlayer> CreatePortAudioPlayer(agi::AudioProvider *providers, wxWindow *window);
+ std::unique_ptr<AudioPlayer> CreatePulseAudioPlayer(agi::AudioProvider *providers, wxWindow *window);
+ std::unique_ptr<AudioPlayer> CreateOSSPlayer(agi::AudioProvider *providers, wxWindow *window);
++std::unique_ptr<AudioPlayer> CreateWebAudioPlayer(agi::AudioProvider *providers, wxWindow *window);
+ 
+ namespace {
+ 	struct factory {
+@@ -52,6 +53,9 @@ namespace {
+ 	};
+ 
+ 	const std::initializer_list<factory> factories = {
++#ifdef __EMSCRIPTEN__
++		{"Web Audio", CreateWebAudioPlayer, false},
++#endif
+ #ifdef WITH_ALSA
+ 		{"ALSA", CreateAlsaPlayer, false},
+ #endif
+diff --git a/src/audio_provider_factory.cpp b/src/audio_provider_factory.cpp
+index 62f651707..6f1f74fc2 100644
+--- a/src/audio_provider_factory.cpp
++++ b/src/audio_provider_factory.cpp
+@@ -131,6 +131,9 @@ std::unique_ptr<agi::AudioProvider> GetAudioProvider(fs::path const& filename,
+ 		return CreateLockAudioProvider(std::move(provider));
+ 
+ 	// Convert to RAM
++#ifdef __EMSCRIPTEN__
++	cache = 1; // There is no disk, and mapping files into memory doesn't work
++#endif
+ 	if (cache == 1) return CreateRAMAudioProvider(std::move(provider));
+ 
+ 	// Convert to HD
+diff --git a/src/auto4_base.cpp b/src/auto4_base.cpp
+index 74254bb55..bc3b36863 100644
+--- a/src/auto4_base.cpp
++++ b/src/auto4_base.cpp
+@@ -38,6 +38,10 @@
+ #include "options.h"
+ #include "subs_controller.h"
+ 
++#ifdef __EMSCRIPTEN__
++#include "web/wait.h"
++#endif
++
+ #include <libaegisub/ass/string_codec.h>
+ #include <libaegisub/dispatch.h>
+ #include <libaegisub/fs.h>
+@@ -313,6 +317,15 @@ namespace Automation4 {
+ 
+ 	void AutoloadScriptManager::Reload()
+ 	{
++#ifdef __EMSCRIPTEN__
++		// Waiting for the scripts lets other events through, which may want to reload them again
++		static bool loading = false, again = false;
++		if (loading) {
++			again = true;
++			return;
++		}
++		loading = true;
++#endif
+ 		scripts.clear();
+ 
+ 		std::vector<std::future<std::unique_ptr<Script>>> script_futures;
+@@ -326,11 +339,24 @@ namespace Automation4 {
+ 			dirnames.insert(dirname);
+ 
+ 			for (auto filename : agi::fs::DirectoryIterator(dirname, "*.*"))
+-				script_futures.emplace_back(std::async(std::launch::async, [=] {
+-					return ScriptFactory::CreateFromFile(dirname/filename, false, false);
+-				}));
++			{
++				auto load = [=] { return ScriptFactory::CreateFromFile(dirname/filename, false, false); };
++#ifdef __EMSCRIPTEN__
++				// Browsers can't start any number of threads while the main thread waits,
++				// so share the existing ones
++				auto task = std::make_shared<std::packaged_task<std::unique_ptr<Script>()>>(load);
++				script_futures.emplace_back(task->get_future());
++				agi::dispatch::Background().Async([task] { (*task)(); });
++#else
++				script_futures.emplace_back(std::async(std::launch::async, load));
++#endif
++			}
+ 		}
+ 
++#ifdef __EMSCRIPTEN__
++		WaitInBackground([&] { for (auto const& future : script_futures) future.wait(); });
++#endif
++
+ 		int error_count = 0;
+ 		int warning_count = 0;		// Count of scripts that have warnings (as opposed to count of all warnings)
+ 		for (auto& future : script_futures) {
+@@ -356,6 +382,14 @@ namespace Automation4 {
+ 		}
+ 
+ 		ScriptsChanged();
++
++#ifdef __EMSCRIPTEN__
++		loading = false;
++		if (again) {
++			again = false;
++			Reload();
++		}
++#endif
+ 	}
+ 
+ 	LocalScriptManager::LocalScriptManager(agi::Context *c)
+diff --git a/src/auto4_lua_assfile.cpp b/src/auto4_lua_assfile.cpp
+index 9430a5ea9..8954db902 100644
+--- a/src/auto4_lua_assfile.cpp
++++ b/src/auto4_lua_assfile.cpp
+@@ -371,15 +371,15 @@ namespace Automation4 {
+ 
+ 				lua_pushvalue(L, 1);
+ 				if (strcmp(idx, "delete") == 0)
+-					lua_pushcclosure(L, closure_wrapper_v<&LuaAssFile::ObjectDelete, false>, 1);
++					lua_pushcclosure(L, exception_wrapper<closure_wrapper_v<&LuaAssFile::ObjectDelete, false>>, 1);
+ 				else if (strcmp(idx, "deleterange") == 0)
+-					lua_pushcclosure(L, closure_wrapper_v<&LuaAssFile::ObjectDeleteRange, false>, 1);
++					lua_pushcclosure(L, exception_wrapper<closure_wrapper_v<&LuaAssFile::ObjectDeleteRange, false>>, 1);
+ 				else if (strcmp(idx, "insert") == 0)
+-					lua_pushcclosure(L, closure_wrapper_v<&LuaAssFile::ObjectInsert, false>, 1);
++					lua_pushcclosure(L, exception_wrapper<closure_wrapper_v<&LuaAssFile::ObjectInsert, false>>, 1);
+ 				else if (strcmp(idx, "append") == 0)
+-					lua_pushcclosure(L, closure_wrapper_v<&LuaAssFile::ObjectAppend, false>, 1);
++					lua_pushcclosure(L, exception_wrapper<closure_wrapper_v<&LuaAssFile::ObjectAppend, false>>, 1);
+ 				else if (strcmp(idx, "script_resolution") == 0)
+-					lua_pushcclosure(L, closure_wrapper<&LuaAssFile::LuaGetScriptResolution>, 1);
++					lua_pushcclosure(L, exception_wrapper<closure_wrapper<&LuaAssFile::LuaGetScriptResolution>>, 1);
+ 				else {
+ 					// idiot
+ 					lua_pop(L, 1);
+@@ -622,7 +622,7 @@ namespace Automation4 {
+ 	int LuaAssFile::ObjectIPairs(lua_State *L)
+ 	{
+ 		lua_pushvalue(L, lua_upvalueindex(1)); // push 'this' as userdata
+-		lua_pushcclosure(L, closure_wrapper<&LuaAssFile::IterNext>, 1);
++		lua_pushcclosure(L, exception_wrapper<closure_wrapper<&LuaAssFile::IterNext>>, 1);
+ 		lua_pushnil(L);
+ 		push_value(L, 0);
+ 		return 3;
+diff --git a/src/auto4_lua_progresssink.cpp b/src/auto4_lua_progresssink.cpp
+index 856912131..f000c28a8 100644
+--- a/src/auto4_lua_progresssink.cpp
++++ b/src/auto4_lua_progresssink.cpp
+@@ -111,6 +111,13 @@ namespace Automation4 {
+ 		lua_getglobal(L, "aegisub");
+ 		set_field_to_nil(L, -2, "progress");
+ 		set_field_to_nil(L, -2, "debug");
++		set_field_to_nil(L, -2, "log");
++		set_field_to_nil(L, -2, "dialog");
++		lua_pop(L, 1);
++
++		// scripts may have kept some of the functions
++		lua_getfield(L, LUA_REGISTRYINDEX, "progress_sink");
++		*static_cast<ProgressSink**>(lua_touserdata(L, -1)) = nullptr;
+ 		lua_pop(L, 1);
+ 
+ 		set_field_to_nil(L, LUA_REGISTRYINDEX, "progress_sink");
+@@ -119,7 +126,9 @@ namespace Automation4 {
+ 	ProgressSink* LuaProgressSink::GetObjPointer(lua_State *L, int idx)
+ 	{
+ 		assert(lua_type(L, idx) == LUA_TUSERDATA);
+-		return *((ProgressSink**)lua_touserdata(L, idx));
++		auto ps = *((ProgressSink**)lua_touserdata(L, idx));
++		if (!ps) error(L, "This function is only available while a macro or filter is running");
++		return ps;
+ 	}
+ 
+ 	int LuaProgressSink::LuaSetProgress(lua_State *L)
+diff --git a/src/base_grid.cpp b/src/base_grid.cpp
+index 15c9e30c4..7642ffbf7 100644
+--- a/src/base_grid.cpp
++++ b/src/base_grid.cpp
+@@ -151,9 +151,8 @@ void BaseGrid::OnSubtitlesCommit(int type) {
+ 
+ void BaseGrid::OnShowColMenu(wxCommandEvent &event) {
+ 	int item = event.GetId() - MENU_SHOW_COL;
+-	bool new_value = !columns_visible[item];
+-
+ 	columns_visible.resize(columns.size(), true);
++	bool new_value = !columns_visible[item];
+ 	columns_visible[item] = new_value;
+ 	OPT_SET("Subtitle/Grid/Column")->SetListBool(columns_visible);
+ 	columns[item]->SetVisible(new_value);
+diff --git a/src/dialog_about.cpp b/src/dialog_about.cpp
+index 10b15529d..a1a14b892 100644
+--- a/src/dialog_about.cpp
++++ b/src/dialog_about.cpp
+@@ -38,6 +38,10 @@
+ #include <wx/statbmp.h>
+ #include <wx/statline.h>
+ #include <wx/stattext.h>
++#ifdef __EMSCRIPTEN__
++#include <emscripten.h>
++#include <wx/hyperlink.h>
++#endif
+ #include <wx/textctrl.h>
+ 
+ void ShowAboutDialog(wxWindow *parent) {
+@@ -114,6 +118,10 @@ void ShowAboutDialog(wxWindow *parent) {
+ # ifdef __WINDOWS__
+ 		"    vsfilter - Copyright (c) Gabest et al;\n"
+ # endif
++#endif
++#ifdef __EMSCRIPTEN__
++		"    FriBidi - Copyright (c) Behdad Esfahbod et al;\n"
++		"    libiconv - Copyright (c) Free Software Foundation, Inc.;\n"
+ #endif
+ 		"    libass - Copyright (c) Evgeniy Stepanov, Grigori Goronzy;\n"
+ 		"    Matroska Parser - Copyright (c) Mike Matsnev;\n"
+@@ -129,6 +137,9 @@ void ShowAboutDialog(wxWindow *parent) {
+ 		"    libportal - Copyright (c) libportal authors;\n"
+ #endif
+ 		+ _("\nSee the help file for full credits.\n")
++#ifdef __EMSCRIPTEN__
++		+ "\nThis web version uses FFmpeg, FriBidi, libiconv and parts of wxWidgets under the GNU Lesser General Public License. See the links below for its source code and all licenses.\n\n"
++#endif
+ #ifdef BUILD_CREDIT
+ 		+ fmt_tl("Built by %s on %s.", GetAegisubBuildCredit(), GetAegisubBuildTime())
+ #endif
+@@ -144,6 +155,12 @@ void ShowAboutDialog(wxWindow *parent) {
+ 	MainSizer->Add(new wxStaticBitmap(&d, -1, GETIMAGE(splash)), 0, wxCENTER, 0);
+ 	MainSizer->Add(new wxStaticLine(&d, wxID_ANY), 0, wxEXPAND, 0);
+ 	MainSizer->Add(textctrl, 0, wxEXPAND, 0);
++#ifdef __EMSCRIPTEN__
++	auto links = new wxBoxSizer(wxHORIZONTAL);
++	links->Add(new wxHyperlinkCtrl(&d, -1, "Source code", "https://github.com/seproDev/aegisub-web"), 0, wxRIGHT, 20);
++	links->Add(new wxHyperlinkCtrl(&d, -1, "Licenses", emscripten_run_script_string("new URL('licenses.txt', location.href).href")));
++	MainSizer->Add(links, 0, wxCENTER | wxTOP | wxBOTTOM, 6);
++#endif
+ 	MainSizer->Add(new wxStaticLine(&d, wxID_ANY), 0, wxEXPAND, 0);
+ 	MainSizer->Add(d.CreateButtonSizer(wxOK), 0, wxEXPAND | wxALL, 6);
+ 
+diff --git a/src/dialog_automation.cpp b/src/dialog_automation.cpp
+index cbc8934c1..d2b130def 100644
+--- a/src/dialog_automation.cpp
++++ b/src/dialog_automation.cpp
+@@ -37,6 +37,9 @@
+ #include "libresrc/libresrc.h"
+ #include "options.h"
+ 
++#include <libaegisub/format_path.h>
++#include <libaegisub/fs.h>
++#include <libaegisub/path.h>
+ #include <libaegisub/signal.h>
+ 
+ #include <algorithm>
+@@ -51,6 +54,10 @@
+ #include <wx/msgdlg.h>
+ #include <wx/sizer.h>
+ 
++#ifdef __EMSCRIPTEN__
++#include <emscripten.h>
++#endif
++
+ namespace {
+ /// Struct to attach a flag for global/local to scripts
+ struct ExtraScriptInfo {
+@@ -58,6 +65,14 @@ struct ExtraScriptInfo {
+ 	bool is_global;
+ };
+ 
++#ifdef __EMSCRIPTEN__
++/// Was this script installed by the user, as opposed to coming with Aegisub?
++bool is_installed(Automation4::Script *script) {
++	auto user = config::path->Decode("?user/").string();
++	return script->GetFilename().string().starts_with(user);
++}
++#endif
++
+ class DialogAutomation final : public wxDialog {
+ 	agi::Context *context;
+ 
+@@ -123,6 +138,13 @@ DialogAutomation::DialogAutomation(agi::Context *c)
+ 
+ 	list->Bind(wxEVT_LIST_ITEM_SELECTED, std::bind(&DialogAutomation::UpdateDisplay, this));
+ 	list->Bind(wxEVT_LIST_ITEM_DESELECTED, std::bind(&DialogAutomation::UpdateDisplay, this));
++#ifdef __EMSCRIPTEN__
++	// The user can't put files into the autoload folder there
++	wxButton *install_button = new wxButton(this, -1, "&Install...");
++	install_button->SetToolTip("Install scripts from .lua, .moon or .zip files, to have them loaded whenever Aegisub starts");
++	install_button->Bind(wxEVT_BUTTON, [](wxCommandEvent&) { EM_ASM({ Module.scripts.choose(); }); });
++#endif
++
+ 	add_button->Bind(wxEVT_BUTTON, &DialogAutomation::OnAdd, this);
+ 	remove_button->Bind(wxEVT_BUTTON, &DialogAutomation::OnRemove, this);
+ 	reload_button->Bind(wxEVT_BUTTON, &DialogAutomation::OnReload, this);
+@@ -138,6 +160,9 @@ DialogAutomation::DialogAutomation(agi::Context *c)
+ 	// button layout
+ 	wxSizer *button_box = new wxBoxSizer(wxHORIZONTAL);
+ 	button_box->AddStretchSpacer(2);
++#ifdef __EMSCRIPTEN__
++	button_box->Add(install_button, 0);
++#endif
+ 	button_box->Add(add_button, 0);
+ 	button_box->Add(remove_button, 0);
+ 	button_box->AddSpacer(10);
+@@ -207,7 +232,11 @@ void DialogAutomation::UpdateDisplay()
+ 	int i = list->GetNextItem(-1, wxLIST_NEXT_ALL, wxLIST_STATE_SELECTED);
+ 	bool selected = i >= 0;
+ 	bool local = selected && !script_info[list->GetItemData(i)].is_global;
++#ifdef __EMSCRIPTEN__
++	remove_button->Enable(local || (selected && is_installed(script_info[list->GetItemData(i)].script)));
++#else
+ 	remove_button->Enable(local);
++#endif
+ 	reload_button->Enable(selected);
+ }
+ 
+@@ -250,6 +279,16 @@ void DialogAutomation::OnRemove(wxCommandEvent &)
+ 	int i = list->GetNextItem(-1, wxLIST_NEXT_ALL, wxLIST_STATE_SELECTED);
+ 	if (i < 0) return;
+ 	const ExtraScriptInfo &ei = script_info[list->GetItemData(i)];
++#ifdef __EMSCRIPTEN__
++	if (ei.is_global && is_installed(ei.script)) {
++		auto filename = ei.script->GetFilename();
++		if (wxMessageBox(fmt_tl("Delete the installed script %s?", filename.filename()), _("Remove"), wxYES_NO | wxICON_QUESTION, this) != wxYES)
++			return;
++		agi::fs::Remove(filename);
++		global_manager->Reload();
++		return;
++	}
++#endif
+ 	if (ei.is_global) return;
+ 
+ 	local_manager->Remove(ei.script);
+diff --git a/src/dialog_colorpicker.cpp b/src/dialog_colorpicker.cpp
+index f5148c6f0..05ffcc408 100644
+--- a/src/dialog_colorpicker.cpp
++++ b/src/dialog_colorpicker.cpp
+@@ -65,6 +65,10 @@
+ #include <wx/stattext.h>
+ #include <wx/textctrl.h>
+ 
++#ifdef __EMSCRIPTEN__
++#include <emscripten.h>
++#endif
++
+ #ifdef __WXMAC__
+ namespace osx { void DropFromScreen(int x, int y, int resx, int resy, int magnification, wxMemoryDC &capdc); }
+ #endif
+@@ -83,6 +87,11 @@ static const int spectrum_horz_vert_arrow_size = 4;
+ // this could be made configurable
+ static constexpr bool enable_os_eyedropper = true;
+ static constexpr bool enable_screenshot_eyedropper = false;
++#elif defined(__EMSCRIPTEN__)
++// Pages can't take screenshots, and only Chromium has an eyedropper
++EM_JS(int, web_has_eyedropper, (), { return !!globalThis.EyeDropper; });
++static const bool enable_os_eyedropper = web_has_eyedropper();
++static constexpr bool enable_screenshot_eyedropper = false;
+ #else
+ static constexpr bool enable_os_eyedropper = false;
+ static constexpr bool enable_screenshot_eyedropper = true;
+@@ -1153,6 +1162,20 @@ void DialogColorPicker::OnOsDropperClick(wxCommandEvent&) {
+ 	xdp_portal_pick_color(agi::xdp_utils::portal, parent.get(), nullptr, PortalPickColorCallback, static_cast<wxEvtHandler *>(this));
+ }
+ 
++#elif defined(__EMSCRIPTEN__)
++
++void DialogColorPicker::OnOsDropperClick(wxCommandEvent&) {
++	EM_ASM({
++		new EyeDropper().open().then((picked) => {
++			// "#rrggbb", or "rgba(r, g, b, a)" in older versions
++			const [r, g, b] = picked.sRGBHex[0] === '#'
++				? picked.sRGBHex.match(/[0-9a-f]{2}/gi).map((c) => parseInt(c, 16))
++				: picked.sRGBHex.match(/\d+/g).map(Number);
++			Module._aegisub_colour_picked($0, r, g, b);
++		}, () => {}); // cancelled
++	}, static_cast<wxEvtHandler *>(this));
++}
++
+ #else // WITH_LIBPORTAL
+ 
+ void DialogColorPicker::OnOsDropperClick(wxCommandEvent&) {
+@@ -1163,6 +1186,12 @@ void DialogColorPicker::OnOsDropperClick(wxCommandEvent&) {
+ 
+ }
+ 
++#ifdef __EMSCRIPTEN__
++extern "C" EMSCRIPTEN_KEEPALIVE void aegisub_colour_picked(wxEvtHandler *target, int r, int g, int b) {
++	target->QueueEvent(new ValueEvent<agi::Color>(EVT_OS_SELECT, 0, agi::Color(r, g, b)));
++}
++#endif
++
+ bool GetColorFromUser(wxWindow* parent, agi::Color original, bool alpha, std::function<void (agi::Color)> callback) {
+ 	DialogColorPicker dialog(parent, original, callback, alpha);
+ 	bool ok = dialog.ShowModal() == wxID_OK;
+diff --git a/src/dialog_fonts_collector.cpp b/src/dialog_fonts_collector.cpp
+index 4b2f39fac..03dce71f7 100644
+--- a/src/dialog_fonts_collector.cpp
++++ b/src/dialog_fonts_collector.cpp
+@@ -239,7 +239,7 @@ DialogFontsCollector::DialogFontsCollector(agi::Context *c)
+ #endif
+ 	};
+ 
+-	mode = static_cast<FcMode>(mid<int>(0, OPT_GET("Tool/Fonts Collector/Action")->GetInt(), std::size(modes)));
++	mode = static_cast<FcMode>(mid<int>(0, OPT_GET("Tool/Fonts Collector/Action")->GetInt(), std::size(modes) - 1));
+ 	collection_mode = new wxRadioBox(this, -1, _("Action"), wxDefaultPosition, wxDefaultSize, std::size(modes), modes, 1);
+ 	collection_mode->SetSelection(static_cast<int>(mode));
+ 
+@@ -394,10 +394,18 @@ void DialogFontsCollector::UpdateControls() {
+ 		}
+ 	}
+ 
+-#ifdef __APPLE__
+-	// wxStaticText auto-wraps everywhere but OS X
++#if defined(__APPLE__) || defined(__EMSCRIPTEN__)
++	// wxStaticText auto-wraps everywhere but OS X and the web
+ 	dest_label->Wrap(dest_label->GetParent()->GetSize().GetWidth() - 20);
+ 	Layout();
++#ifdef __EMSCRIPTEN__
++	// A second line needs room
++	if (GetSizer()) {
++		wxSize size = GetSize();
++		size.IncTo(GetSizer()->ComputeFittingWindowSize(this));
++		SetSize(size);
++	}
++#endif
+ #endif
+ }
+ 
+diff --git a/src/dialog_progress.cpp b/src/dialog_progress.cpp
+index 314c79ec3..281f64185 100644
+--- a/src/dialog_progress.cpp
++++ b/src/dialog_progress.cpp
+@@ -239,6 +239,7 @@ void DialogProgress::OnCancel(wxCommandEvent &) {
+ 	ps->Cancel();
+ 	cancel_button->Enable(false);
+ 	cancel_button->SetLabelText(_("Cancelling..."));
++	Layout();
+ }
+ 
+ void DialogProgress::SetProgress(int target) {
+diff --git a/src/font_file_lister_fontconfig.cpp b/src/font_file_lister_fontconfig.cpp
+index 7397d6e72..3677670ce 100644
+--- a/src/font_file_lister_fontconfig.cpp
++++ b/src/font_file_lister_fontconfig.cpp
+@@ -23,6 +23,10 @@
+ #include <fontconfig/fontconfig.h>
+ #include <wx/intl.h>
+ 
++#ifdef __EMSCRIPTEN__
++#include "web/fonts.h"
++#endif
++
+ namespace {
+ bool pattern_matches(FcPattern *pat, const char *field, std::string const& name) {
+ 	FcChar8 *str;
+@@ -62,6 +66,10 @@ CollectionResult FontConfigFontFileLister::GetFontPaths(std::string const& facen
+ 	std::string family = facename[0] == '@' ? facename.substr(1) : facename;
+ 	boost::to_lower(family);
+ 
++#ifdef __EMSCRIPTEN__
++	if (WaitForFont(family)) FcConfigBuildFonts(config);
++#endif
++
+ 	int weight = bold == 0 ? 400 :
+ 	             bold == 1 ? 700 :
+ 	                         bold;
+diff --git a/src/frame_main.h b/src/frame_main.h
+index 25bed9e3f..f81edf15a 100644
+--- a/src/frame_main.h
++++ b/src/frame_main.h
+@@ -46,6 +46,11 @@ class FrameMain : public wxFrame, private agi::signal::ConnectionScope {
+ 	friend class AegisubApp;
+ 
+ 	std::unique_ptr<agi::Context> context;
++#ifdef __EMSCRIPTEN__
++public:
++	agi::Context& Context() { return *context; }
++private:
++#endif
+ 
+     // XXX: Make Freeze()/Thaw() noops on GTK, this seems to be buggy
+ #ifdef __WXGTK__
+diff --git a/src/gl_text.cpp b/src/gl_text.cpp
+index d638fbcfa..d8d1599d2 100644
+--- a/src/gl_text.cpp
++++ b/src/gl_text.cpp
+@@ -46,7 +46,9 @@
+ #include <algorithm>
+ #include <boost/noncopyable.hpp>
+ 
+-#ifdef HAVE_OPENGL_GL_H
++#ifdef __EMSCRIPTEN__
++#include "web/gl1.h"
++#elif defined(HAVE_OPENGL_GL_H)
+ #include <OpenGL/gl.h>
+ #else
+ #include <GL/gl.h>
+diff --git a/src/gl_wrap.cpp b/src/gl_wrap.cpp
+index 2b335902a..d0ebd6cd0 100644
+--- a/src/gl_wrap.cpp
++++ b/src/gl_wrap.cpp
+@@ -23,7 +23,9 @@
+ 
+ #include <wx/colour.h>
+ 
+-#ifdef HAVE_OPENGL_GL_H
++#ifdef __EMSCRIPTEN__
++#include "web/gl1.h"
++#elif defined(HAVE_OPENGL_GL_H)
+ #include <OpenGL/gl.h>
+ #include <OpenGL/glext.h>
+ #else
+@@ -40,14 +42,16 @@ static const float pi = 3.1415926535897932384626433832795f;
+ 
+ #ifdef __WIN32__
+ #define glGetProc(a) wglGetProcAddress(a)
+-#elif !defined(__APPLE__)
++#elif !defined(__APPLE__) && !defined(__EMSCRIPTEN__)
+ #include <GL/glx.h>
+ #define glGetProc(a) glXGetProcAddress((const GLubyte *)(a))
+ #endif
+ 
+-#if defined(__APPLE__)
+-// Not required on OS X.
++#if defined(__APPLE__) || defined(__EMSCRIPTEN__)
++// Not required on OS X and the web.
++#ifndef APIENTRY
+ #define APIENTRY
++#endif
+ #define GL_EXT(type, name)
+ #else
+ #define GL_EXT(type, name) \
+@@ -331,8 +335,8 @@ void OpenGLWrapper::DrawLineStrip(size_t dim, std::vector<float> const& lines) {
+ }
+ 
+ // Substitute for glMultiDrawArrays for sub-1.4 OpenGL
+-// Not required on OS X.
+-#ifndef __APPLE__
++// Not required on OS X and the web.
++#if !defined(__APPLE__) && !defined(__EMSCRIPTEN__)
+ static void APIENTRY glMultiDrawArraysFallback(GLenum mode, const GLint *first, const GLsizei *count, GLsizei primcount) {
+ 	for (int i = 0; i < primcount; ++i) {
+ 		glDrawArrays(mode, *first++, *count++);
+diff --git a/src/help_button.cpp b/src/help_button.cpp
+index 1fc89a6c7..31ad88f90 100644
+--- a/src/help_button.cpp
++++ b/src/help_button.cpp
+@@ -49,8 +49,8 @@ static const char *pages[][2] = {
+ 	{"Properties", "Properties"},
+ 	{"Resample resolution", "Resolution_Resampler"},
+ 	{"Resolution and matrix", "Resolution_and_Matrix"},
+-	{"Shift Times", "Shift_Times"},
+ 	{"Select Lines", "Select_Lines"},
++	{"Shift Times", "Shift_Times"},
+ 	{"Spell Checker", "Spell_Checker"},
+ 	{"Style Editor", "Styles"},
+ 	{"Styles Manager", "Styles"},
+diff --git a/src/hotkey.cpp b/src/hotkey.cpp
+index 2a6ccf26c..aa85b6d0c 100644
+--- a/src/hotkey.cpp
++++ b/src/hotkey.cpp
+@@ -79,7 +79,7 @@ agi::hotkey::Hotkey *inst = nullptr;
+ void init() {
+ 	inst = new agi::hotkey::Hotkey(
+ 		config::path->Decode("?user/hotkey.json"),
+-		GET_DEFAULT_CONFIG(default_hotkey));
++		GET_DEFAULT_HOTKEYS());
+ 
+ 	auto migrations = OPT_GET("App/Hotkey Migrations")->GetListString();
+ 
+diff --git a/src/include/agi_pre.h b/src/include/agi_pre.h
+index 64b10237d..4a6476316 100644
+--- a/src/include/agi_pre.h
++++ b/src/include/agi_pre.h
+@@ -201,7 +201,9 @@
+ #include <wx/wxcrt.h>
+ #include <wx/wxcrtvararg.h>
+ 
+-#ifdef HAVE_OPENGL_GL_H
++#ifdef __EMSCRIPTEN__
++#include "web/gl1.h"
++#elif defined(HAVE_OPENGL_GL_H)
+ #include <OpenGL/gl.h>
+ #else
+ #include <GL/gl.h>
+diff --git a/src/include/agi_pre_c.h b/src/include/agi_pre_c.h
+index 671fcb292..7ebe9c53b 100644
+--- a/src/include/agi_pre_c.h
++++ b/src/include/agi_pre_c.h
+@@ -42,7 +42,7 @@
+ 
+ #ifdef HAVE_OPENGL_GL_H
+ #include <OpenGL/gl.h>
+-#else
++#elif !defined(__EMSCRIPTEN__)
+ #include <GL/gl.h>
+ #endif
+ 
+diff --git a/src/libresrc/default_config.json b/src/libresrc/default_config.json
+index 81a75d662..8402cca79 100644
+--- a/src/libresrc/default_config.json
++++ b/src/libresrc/default_config.json
+@@ -488,6 +488,7 @@
+ 				{"bool" : false},
+ 				{"bool" : false},
+ 				{"bool" : false},
++				{"bool" : false},
+ 				{"bool" : true}
+ 			]
+ 		},
+diff --git a/src/libresrc/libresrc.h b/src/libresrc/libresrc.h
+index 85f535aca..da4b4fd46 100644
+--- a/src/libresrc/libresrc.h
++++ b/src/libresrc/libresrc.h
+@@ -38,6 +38,11 @@ wxIcon libresrc_geticon(const unsigned char *image, size_t size);
+ #define GETIMAGE(a) libresrc_getimage(a, sizeof(a))
+ 
+ #define GET_DEFAULT_CONFIG(a) std::string_view(reinterpret_cast<const char *>(a), sizeof(a))
++#ifdef __EMSCRIPTEN__
++#define GET_DEFAULT_HOTKEYS() (wxGetOsVersion() & wxOS_MAC ? GET_DEFAULT_CONFIG(default_hotkey_mac) : GET_DEFAULT_CONFIG(default_hotkey))
++#else
++#define GET_DEFAULT_HOTKEYS() GET_DEFAULT_CONFIG(default_hotkey)
++#endif
+ 
+ // height is the desired displayed height of the bitmap bundle in DIP.
+ // Having to specify this when constructing the bitmap is slightly awkward,
+diff --git a/src/libresrc/manifest.respack.in b/src/libresrc/manifest.respack.in
+index 7782df77d..33f1942f2 100644
+--- a/src/libresrc/manifest.respack.in
++++ b/src/libresrc/manifest.respack.in
+@@ -1,5 +1,6 @@
+ default_config.json|@DEFAULT_CONFIG_PATH@
+ default_hotkey.json|@DEFAULT_HOTKEY_PATH@
++default_hotkey_mac.json|@DEFAULT_HOTKEY_MAC_PATH@
+ default_menu.json|@DEFAULT_MENU_PATH@
+ default_mru.json
+ default_toolbar.json
+diff --git a/src/libresrc/meson.build b/src/libresrc/meson.build
+index 0ff255f43..daff05460 100644
+--- a/src/libresrc/meson.build
++++ b/src/libresrc/meson.build
+@@ -70,6 +70,13 @@ conf_full_json = custom_target('default_config.json',
+ 
+ merged_resources += {'default_config': [conf_full_json, conf_full_json.full_path()]}
+ 
++# The web version learns only when it runs that it is on a Mac
++hotkey_mac_json = custom_target('default_hotkey_mac.json',
++                                command: [combine_config, '@INPUT@', '@OUTPUT@'],
++                                input: ['default_hotkey.json', 'osx/default_hotkey.json'],
++                                output: 'default_hotkey_mac.json')
++merged_resources += {'default_hotkey_mac': [hotkey_mac_json, hotkey_mac_json.full_path()]}
++
+ resmanifest_files = []
+ foreach name, target : merged_resources
+     resmanifest_files += target[0]
+@@ -90,6 +97,7 @@ resmanifest = configure_file(input: resmanifest_base,
+                              configuration: {
+                                  'DEFAULT_CONFIG_PATH': merged_resources['default_config'][1],
+                                  'DEFAULT_HOTKEY_PATH': merged_resources['default_hotkey'][1],
++                                 'DEFAULT_HOTKEY_MAC_PATH': merged_resources['default_hotkey_mac'][1],
+                                  'DEFAULT_MENU_PATH': merged_resources['default_menu'][1],
+                              })
+ 
+diff --git a/src/main.cpp b/src/main.cpp
+index dd97caf0b..67f18c2bb 100644
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -67,6 +67,10 @@
+ 
+ #include <boost/interprocess/streams/bufferstream.hpp>
+ #include <optional>
++#ifdef __EMSCRIPTEN__
++#include <emscripten.h>
++#endif
++
+ #include <wx/clipbrd.h>
+ #include <wx/msgdlg.h>
+ #include <wx/stackwalk.h>
+@@ -291,7 +295,8 @@ bool AegisubApp::OnInit() {
+ 		}
+ 		locale.Init(lang);
+ 
+-#ifdef __APPLE__
++#if defined(__APPLE__) || defined(__EMSCRIPTEN__)
++		// musl's wide printf fails for anything but ASCII with LC_CTYPE set to "C".
+ 		// When run from an app bundle, LC_CTYPE defaults to "C", which breaks on
+ 		// anything involving unicode and in some cases number formatting.
+ 		// The right thing to do here would be to query CoreFoundation for the user's
+@@ -410,6 +415,9 @@ agi::Context& AegisubApp::NewProjectContext() {
+ 		frames.erase(remove(begin(frames), end(frames), frame), end(frames));
+ 		if (frames.empty()) {
+ 			ExitMainLoop();
++#ifdef __EMSCRIPTEN__
++			MAIN_THREAD_ASYNC_EM_ASM({ setTimeout(Module.onExit); });
++#endif
+ 		}
+ 	});
+ 	frames.push_back(frame);
+diff --git a/src/main.h b/src/main.h
+index baef83b3c..b80187142 100644
+--- a/src/main.h
++++ b/src/main.h
+@@ -63,6 +63,8 @@ class AegisubApp : public wxApp {
+ 
+ 	std::vector<FrameMain *> frames;
+ public:
++	std::vector<FrameMain *> const& Frames() const { return frames; }
++
+ 	AegisubApp();
+ 	AegisubLocale locale;
+ 
+diff --git a/src/meson.build b/src/meson.build
+index 876d551ff..e842bb0f8 100644
+--- a/src/meson.build
++++ b/src/meson.build
+@@ -226,6 +226,19 @@ if host_machine.system() != 'windows'
+     )
+ endif
+ 
++if host_machine.system() == 'emscripten'
++    aegisub_src += files(
++        'web/audio_player_web.cpp',
++        'web/blob_file.cpp',
++        'web/fonts.cpp',
++        'web/gl1.cpp',
++        'web/main_web.cpp',
++        'web/text_input.cpp',
++    )
++    # blob_file.cpp adds a file type to WasmFS, whose headers aren't on the include path
++    deps += declare_dependency(compile_args: '-I' + get_option('wasmfs_include'))
++endif
++
+ if conf.has('WITH_FONTCONFIG')
+     aegisub_src += files('font_file_lister_fontconfig.cpp')
+ endif
+diff --git a/src/preferences.cpp b/src/preferences.cpp
+index 6420f2202..baab7fdaf 100644
+--- a/src/preferences.cpp
++++ b/src/preferences.cpp
+@@ -633,7 +633,7 @@ public:
+ 	{ }
+ 
+ 	wxWindow *CreateEditorCtrl(wxWindow *parent, wxRect label_rect, wxVariant const& var) override {
+-		ctrl = new wxTextCtrl(parent, -1, var.GetString(), label_rect.GetPosition(), label_rect.GetSize(), wxTE_PROCESS_ENTER);
++		ctrl = new wxTextCtrl(parent, -1, var.GetString(), label_rect.GetPosition(), label_rect.GetSize(), wxTE_PROCESS_ENTER | wxWANTS_CHARS);
+ 		ctrl->SetInsertionPointEnd();
+ 		ctrl->SelectAll();
+ 		ctrl->Bind(wxEVT_CHAR_HOOK, &HotkeyRenderer::OnKeyDown, this);
+@@ -791,7 +791,7 @@ void Preferences::OnResetDefault(wxCommandEvent&) {
+ 	}
+ 	config::opt->Flush();
+ 
+-	agi::hotkey::Hotkey def_hotkeys("", GET_DEFAULT_CONFIG(default_hotkey));
++	agi::hotkey::Hotkey def_hotkeys("", GET_DEFAULT_HOTKEYS());
+ 	hotkey::inst->SetHotkeyMap(def_hotkeys.GetHotkeyMap());
+ 
+ 	// Close and reopen the dialog to update all the controls with the new values
+diff --git a/src/project.cpp b/src/project.cpp
+index e1ef6170e..0919763d3 100644
+--- a/src/project.cpp
++++ b/src/project.cpp
+@@ -51,6 +51,11 @@
+ #include <cmath>
+ #include <wx/msgdlg.h>
+ 
++#ifdef __EMSCRIPTEN__
++#include "web/fonts.h"
++#include <emscripten.h>
++#endif
++
+ Project::Project(agi::Context *c) : context(c) {
+ 	BindConnection(OPT_SUB("Audio/Cache/Type", &Project::ReloadAudio, this));
+ 	BindConnection(OPT_SUB("Audio/Provider", &Project::ReloadAudio, this));
+@@ -61,6 +66,11 @@ Project::Project(agi::Context *c) : context(c) {
+ 	BindConnection(OPT_SUB("Provider/Video/FFmpegSource/Unsafe Seeking", &Project::ReloadVideo, this));
+ 	BindConnection(OPT_SUB("Subtitle/Provider", &Project::ReloadVideo, this));
+ 	BindConnection(OPT_SUB("Video/Provider", &Project::ReloadVideo, this));
++#ifdef __EMSCRIPTEN__
++	BindConnection(FontsChanged().Connect([this] {
++		if (video_provider) video_provider->LoadSubtitles(context->ass.get());
++	}));
++#endif
+ }
+ 
+ Project::~Project() { }
+@@ -542,6 +552,9 @@ void Project::LoadList(std::vector<agi::fs::path> const& files) {
+ 			audio = file;
+ 	}
+ 
++	if (!subs.empty() && context->subsController->TryToClose() == wxCANCEL)
++		return;
++
+ 	ProjectProperties properties;
+ 	if (!subs.empty()) {
+ 		if (!DoLoadSubtitles(subs, "", properties))
+@@ -572,4 +585,9 @@ void Project::LoadList(std::vector<agi::fs::path> const& files) {
+ 
+ 	if (!subs.empty())
+ 		LoadUnloadFiles(properties);
++
++#ifdef __EMSCRIPTEN__
++	if (!files.empty() && subs.empty() && video.empty() && audio.empty() && timecodes.empty() && keyframes.empty())
++		EM_ASM({ Module.notify('Aegisub does not open files of this type'); });
++#endif
+ }
+diff --git a/src/subs_controller.cpp b/src/subs_controller.cpp
+index d747c4868..d957479af 100644
+--- a/src/subs_controller.cpp
++++ b/src/subs_controller.cpp
+@@ -178,7 +178,7 @@ ProjectProperties SubsController::Load(agi::fs::path const& filename, const char
+ 	// Push the initial state of the file onto the undo stack
+ 	undo_stack.clear();
+ 	redo_stack.clear();
+-	autosaved_commit_id = saved_commit_id = commit_id + 1;
++	autosaved_commit_id = saved_commit_id = next_commit_id; // the commit below
+ 	context->ass->Commit("", AssFile::COMMIT_NEW);
+ 
+ 	// Save backup of file
+@@ -227,7 +227,7 @@ void SubsController::Save(agi::fs::path const& filename, const char *encoding) {
+ void SubsController::Close() {
+ 	undo_stack.clear();
+ 	redo_stack.clear();
+-	autosaved_commit_id = saved_commit_id = commit_id + 1;
++	autosaved_commit_id = saved_commit_id = next_commit_id; // the commit below
+ 	filename.clear();
+ 	AssFile blank;
+ 	blank.swap(*context->ass);
+@@ -292,6 +292,10 @@ void SubsController::AutoSave() {
+ }
+ 
+ bool SubsController::CanSave() const {
++#ifdef __EMSCRIPTEN__
++	// Autosaved files are in the browser's storage, which the user can't get at
++	if (filename.string().starts_with("/home/")) return false;
++#endif
+ 	try {
+ 		return SubtitleFormat::GetWriter(filename)->CanSave(context->ass.get());
+ 	}
+@@ -322,6 +326,7 @@ void SubsController::OnCommit(AssFileCommit c) {
+ 					break;
+ 				}
+ 			}
++			undo_stack.back().commit_id = commit_id;
+ 			*c.commit_id = commit_id;
+ 			return;
+ 		}
+diff --git a/src/subs_preview.cpp b/src/subs_preview.cpp
+index 0c04cb266..1514e23a6 100644
+--- a/src/subs_preview.cpp
++++ b/src/subs_preview.cpp
+@@ -45,6 +45,10 @@
+ #include <wx/dcclient.h>
+ #include <wx/msgdlg.h>
+ 
++#ifdef __EMSCRIPTEN__
++#include "web/fonts.h"
++#endif
++
+ SubtitlesPreview::SubtitlesPreview(wxWindow *parent, wxSize size, int winStyle, agi::Color col)
+ : wxWindow(parent, -1, wxDefaultPosition, size, winStyle)
+ , style(new AssStyle)
+@@ -67,6 +71,9 @@ SubtitlesPreview::SubtitlesPreview(wxWindow *parent, wxSize size, int winStyle,
+ 
+ 	Bind(wxEVT_PAINT, &SubtitlesPreview::OnPaint, this);
+ 	Bind(wxEVT_SIZE, &SubtitlesPreview::OnSize, this);
++#ifdef __EMSCRIPTEN__
++	fonts_changed = FontsChanged().Connect(&SubtitlesPreview::UpdateBitmap, this);
++#endif
+ }
+ 
+ SubtitlesPreview::~SubtitlesPreview() {
+@@ -128,6 +135,7 @@ void SubtitlesPreview::OnSize(wxSizeEvent &evt) {
+ 
+ 	int w = evt.GetSize().GetWidth();
+ 	int h = evt.GetSize().GetHeight();
++	if (w <= 0 || h <= 0) return; // no room for it in a tiny dialog
+ 
+ 	bmp = std::make_unique<wxBitmap>(w, h, -1);
+ 	vid = std::make_unique<DummyVideoProvider>(0.0, 10, w, h, back_color, true);
+diff --git a/src/subs_preview.h b/src/subs_preview.h
+index 1fedbfb03..801df2b5e 100644
+--- a/src/subs_preview.h
++++ b/src/subs_preview.h
+@@ -35,6 +35,7 @@
+ #pragma once
+ 
+ #include <libaegisub/color.h>
++#include <libaegisub/signal.h>
+ 
+ #include <memory>
+ #include <wx/window.h>
+@@ -66,6 +67,10 @@ class SubtitlesPreview final : public wxWindow {
+ 
+ 	std::unique_ptr<DialogProgress> progress;
+ 
++#ifdef __EMSCRIPTEN__
++	agi::signal::Connection fonts_changed;
++#endif
++
+ 	/// Regenerate the bitmap
+ 	void UpdateBitmap();
+ 	/// Resize event handler
+diff --git a/src/subtitle_format.cpp b/src/subtitle_format.cpp
+index 387059ce5..39deed166 100644
+--- a/src/subtitle_format.cpp
++++ b/src/subtitle_format.cpp
+@@ -85,7 +85,7 @@ bool SubtitleFormat::CanSave(const AssFile *subs) const {
+ 
+ 	auto def = boost::flyweight<std::string>("Default");
+ 	for (auto const& line : subs->Events) {
+-		if (line.Style != def || line.GetStrippedText() != line.Text)
++		if (line.Comment || line.Style != def || line.GetStrippedText() != line.Text)
+ 			return false;
+ 	}
+ 
+diff --git a/src/subtitle_format_srt.cpp b/src/subtitle_format_srt.cpp
+index 28f4cddd3..fc039c08b 100644
+--- a/src/subtitle_format_srt.cpp
++++ b/src/subtitle_format_srt.cpp
+@@ -435,7 +435,7 @@ bool SRTSubtitleFormat::CanSave(const AssFile *file) const {
+ 
+ 	auto def = boost::flyweight<std::string>("Default");
+ 	for (auto const& line : file->Events) {
+-		if (line.Style != def)
++		if (line.Comment || line.Style != def)
+ 			return false;
+ 
+ 		auto blocks = line.ParseTags();
+diff --git a/src/subtitles_provider_libass.cpp b/src/subtitles_provider_libass.cpp
+index 65cdbb486..14d5aa839 100644
+--- a/src/subtitles_provider_libass.cpp
++++ b/src/subtitles_provider_libass.cpp
+@@ -38,6 +38,10 @@
+ #include "include/aegisub/subtitles_provider.h"
+ #include "video_frame.h"
+ 
++#ifdef __EMSCRIPTEN__
++#include "web/fonts.h"
++#endif
++
+ #include <libaegisub/background_runner.h>
+ #include <libaegisub/dispatch.h>
+ #include <libaegisub/exception.h>
+@@ -87,6 +91,9 @@ class LibassSubtitlesProvider final : public SubtitlesProvider {
+ 	agi::BackgroundRunner *br;
+ 	std::shared_ptr<cache_thread_shared> shared;
+ 	ASS_Track* ass_track = nullptr;
++#ifdef __EMSCRIPTEN__
++	int fonts_version = FontsVersion();
++#endif
+ 
+ 	ASS_Renderer *renderer() {
+ 		if (shared->ready)
+@@ -119,6 +126,13 @@ public:
+ 	~LibassSubtitlesProvider();
+ 
+ 	void LoadSubtitles(const char *data, size_t len) override {
++#ifdef __EMSCRIPTEN__
++		RequestFontsOf({data, len});
++		if (shared->ready && fonts_version != FontsVersion()) {
++			fonts_version = FontsVersion();
++			Reinitialize();
++		}
++#endif
+ 		if (ass_track) ass_free_track(ass_track);
+ 		ass_track = ass_read_memory(library, const_cast<char *>(data), len, nullptr);
+ 		if (!ass_track) throw agi::InternalError("libass failed to load subtitles.");
+diff --git a/src/utils.cpp b/src/utils.cpp
+index 1d891c747..b2ca9a2a1 100644
+--- a/src/utils.cpp
++++ b/src/utils.cpp
+@@ -33,6 +33,7 @@
+ #include "compat.h"
+ #include "format.h"
+ #include "options.h"
++#include "subs_controller.h"
+ 
+ #include <libaegisub/dispatch.h>
+ #include <libaegisub/fs.h>
+@@ -97,7 +98,7 @@ int SmallestPowerOf2(int x) {
+ 	return x;
+ }
+ 
+-#ifndef __WXMAC__
++#if !defined(__WXMAC__) && !defined(__EMSCRIPTEN__)
+ void RestartAegisub() {
+ 	config::opt->Flush();
+ 
+@@ -263,7 +264,16 @@ static agi::fs::path FileSelector(agi::Context *c, wxString const& message, std:
+ 	if (!option_name.empty())
+ 		path = to_wx(c->path->Decode(OPT_GET(option_name)->GetString()).string());
+ 
+-	agi::fs::path filename = from_wx(wxFileSelector(message, path, to_wx(default_filename), to_wx(default_extension), to_wx(wildcard), flags, parent));
++	std::string name = default_filename;
++#ifdef __EMSCRIPTEN__
++	// Without a dialog of the system the user would have to think of the whole name
++	if (name.empty() && (flags & wxFD_SAVE)) {
++		auto start = default_extension.find_first_not_of("*.");
++		name = c->subsController->Filename().stem().string() + "." +
++			(start != std::string::npos ? default_extension.substr(start) : option_name == "Path/Last/Timecodes" ? "txt" : "ass");
++	}
++#endif
++	agi::fs::path filename = from_wx(wxFileSelector(message, path, to_wx(name), to_wx(default_extension), to_wx(wildcard), flags, parent));
+ 
+ 	if (!filename.empty() && !option_name.empty()) {
+ 		auto dir = filename.parent_path();
+@@ -286,7 +296,11 @@ agi::fs::path SaveFileSelector(agi::Context *c, wxString const& message, std::st
+ }
+ 
+ wxString LocalizedLanguageName(wxString const& lang) {
+-	icu::Locale iculoc(lang.c_str());
++	// ICU doesn't know the @latin of sr_RS@latin
++	wxString id = lang;
++	if (id.Replace("@latin", ""))
++		id.Replace("_", "_Latn_", false);
++	icu::Locale iculoc(id.c_str());
+ 	if (!iculoc.isBogus()) {
+ 		icu::UnicodeString ustr;
+ 		iculoc.getDisplayName(iculoc, ustr);
+diff --git a/src/video_display.cpp b/src/video_display.cpp
+index a59cc47cf..1b2efc816 100644
+--- a/src/video_display.cpp
++++ b/src/video_display.cpp
+@@ -60,7 +60,9 @@
+ #include <wx/textctrl.h>
+ #include <wx/toolbar.h>
+ 
+-#ifdef HAVE_OPENGL_GL_H
++#ifdef __EMSCRIPTEN__
++#include "web/gl1.h"
++#elif defined(HAVE_OPENGL_GL_H)
+ #include <OpenGL/gl.h>
+ #else
+ #include <GL/gl.h>
+@@ -465,7 +467,10 @@ void VideoDisplay::OnMouseWheel(wxMouseEvent& event) {
+ 					dir = -1;
+ 					[[fallthrough]];
+ 				case SCALE_VIDEO:
+-					SetWindowZoom(windowZoomValue + dir * .125 * (wheel / event.GetWheelDelta()));
++					// touchpads send many small movements
++					windowZoomProgress += wheel;
++					SetWindowZoom(windowZoomValue + dir * .125 * (windowZoomProgress / event.GetWheelDelta()));
++					windowZoomProgress %= event.GetWheelDelta();
+ 					break;
+ 
+ 				case ZOOM_VIDEO_REV:
+diff --git a/src/video_display.h b/src/video_display.h
+index 391ee8563..fa22fc260 100644
+--- a/src/video_display.h
++++ b/src/video_display.h
+@@ -100,6 +100,9 @@ class VideoDisplay final : public wxGLCanvas {
+ 	/// The current window zoom level, that is, the ratio of the viewport size to the original video resolution.
+ 	double windowZoomValue;
+ 
++	/// Turning of the mouse wheel which was not enough to change the zoom yet
++	int windowZoomProgress = 0;
++
+ 	/// The zoom level of the video inside the viewport.
+ 	double contentZoomValue = 1;
+ 
+@@ -134,7 +137,7 @@ class VideoDisplay final : public wxGLCanvas {
+ 	/// Frame which will replace the currently visible frame on the next render
+ 	std::shared_ptr<VideoFrame> pending_frame;
+ 
+-	int scale_factor;
++	double scale_factor;
+ 
+ 	/// @brief Draw an overscan mask
+ 	/// @param horizontal_percent The percent of the video reserved horizontally
+diff --git a/src/video_out_gl.cpp b/src/video_out_gl.cpp
+index 014d5128b..af6f06ebc 100644
+--- a/src/video_out_gl.cpp
++++ b/src/video_out_gl.cpp
+@@ -25,7 +25,9 @@
+ #include <libaegisub/log.h>
+ 
+ // These must be included before local headers.
+-#ifdef HAVE_OPENGL_GL_H
++#ifdef __EMSCRIPTEN__
++#include "web/gl1.h"
++#elif defined(HAVE_OPENGL_GL_H)
+ #include <OpenGL/gl.h>
+ #else
+ #include <GL/gl.h>
+diff --git a/src/video_provider_ffmpegsource.cpp b/src/video_provider_ffmpegsource.cpp
+index 3cbd9fd2a..5dc9c16b9 100644
+--- a/src/video_provider_ffmpegsource.cpp
++++ b/src/video_provider_ffmpegsource.cpp
+@@ -40,6 +40,10 @@
+ #include "utils.h"
+ #include "video_frame.h"
+ 
++#ifdef __EMSCRIPTEN__
++#include "web/wait.h"
++#endif
++
+ #include <libaegisub/fs.h>
+ 
+ #include <string_view>
+@@ -224,6 +228,12 @@ void FFmpegSourceVideoProvider::LoadVideo(agi::fs::path const& filename, ycbcr::
+ 	else
+ 		SeekMode = FFMS_SEEK_NORMAL;
+ 
++#ifdef __EMSCRIPTEN__
++	// By default the decoder starts one per CPU core, of which there are at most 8.
++	// Converting colours takes 4.
++	PrepareThreads(std::max(Threads, 8) + 8);
++#endif
++
+ 	VideoSource = FFMS_CreateVideoSource(filename.string().c_str(), TrackNumber, Index, Threads, SeekMode, &ErrInfo);
+ 	if (!VideoSource)
+ 		throw VideoOpenError(std::string("Failed to open video track: ") + ErrInfo.Buffer);
+diff --git a/subprojects/iconv/meson.build b/subprojects/iconv/meson.build
+index 458cd9d51..033ce5b7a 100644
+--- a/subprojects/iconv/meson.build
++++ b/subprojects/iconv/meson.build
+@@ -14,7 +14,8 @@ iconv_incs = include_directories(
+     'libiconv'
+ )
+ 
+-libiconv = static_library('iconv', iconv_src, include_directories: iconv_incs)
++libiconv = static_library('iconv', iconv_src, include_directories: iconv_incs,
++                          c_args: host_machine.system() == 'emscripten' ? ['-DLIBDIR=""'] : [])
+ libiconv_dep = declare_dependency(link_with: libiconv,
+                                   include_directories: iconv_incs)
+ 

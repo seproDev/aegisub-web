@@ -1,0 +1,190 @@
+diff --git a/src/ffi.cc b/src/ffi.cc
+index 14e3109..96e58a9 100644
+--- a/src/ffi.cc
++++ b/src/ffi.cc
+@@ -122,7 +122,24 @@ void destroy_cdata(lua_State *L, cdata &cd) {
+     cd.decl.~T();
+ }
+ 
+-void destroy_closure(lua_State *, closure_data *cd) {
++void push_callbacks(lua_State *L) {
++    lua_getfield(L, LUA_REGISTRYINDEX, "cffi_callbacks");
++    if (lua_isnil(L, -1)) {
++        lua_pop(L, 1);
++        lua_newtable(L);
++        lua_pushvalue(L, -1);
++        lua_setfield(L, LUA_REGISTRYINDEX, "cffi_callbacks");
++    }
++}
++
++void destroy_closure(lua_State *L, closure_data *cd) {
++    if (cd->symp) {
++        push_callbacks(L);
++        lua_pushlightuserdata(L, cd->symp);
++        lua_pushnil(L);
++        lua_rawset(L, -3);
++        lua_pop(L, 1);
++    }
+     cd->~closure_data();
+     delete[] util::pun<unsigned char *>(cd);
+ }
+@@ -264,6 +281,7 @@ static void make_cdata_func(
+         if (cd) {
+             /* copying existing callback reference */
+             fud.as<fdata>().cd = cd;
++            std::memcpy(&fud.as<fdata>().sym, &cd->symp, sizeof(void *));
+             return;
+         }
+         cd = util::pun<closure_data *>(new unsigned char[
+@@ -302,6 +320,12 @@ static void make_cdata_func(
+         }
+         cd->L = L;
+         fud.as<fdata>().cd = cd;
++        cd->symp = symp;
++        push_callbacks(L);
++        lua_pushlightuserdata(L, symp);
++        lua_pushvalue(L, -3);
++        lua_rawset(L, -3);
++        lua_pop(L, 1);
+     }
+ }
+ 
+@@ -720,6 +744,10 @@ static inline bool ptr_convertible(
+     ) {
+         return ptr_convertible(fpb, tpb);
+     }
++    if (fpb.integer() && tpb.integer()) {
++        /* like LuaJIT, don't insist on the same signedness */
++        return fpb.alloc_size() == tpb.alloc_size();
++    }
+     return fpb.is_same(tpb, true, true);
+ }
+ 
+diff --git a/src/ffi.hh b/src/ffi.hh
+index 7b3684a..c80aeef 100644
+--- a/src/ffi.hh
++++ b/src/ffi.hh
+@@ -201,6 +201,7 @@ struct closure_data {
+     int fref = LUA_REFNIL;
+     lua_State *L = nullptr;
+     ffi_closure *closure = nullptr;
++    void *symp = nullptr; /* what C calls */
+ 
+     ~closure_data() {
+         if (!closure) {
+@@ -319,6 +320,11 @@ static inline std::size_t cdata_value_size(lua_State *L, int idx) {
+ void destroy_cdata(lua_State *L, cdata &cd);
+ void destroy_closure(lua_State *L, closure_data *cd);
+ 
++/* pushes the table of all callbacks by their address: they stay valid until
++ * freed, and can be freed through any pointer to them, as in LuaJIT
++ */
++void push_callbacks(lua_State *L);
++
+ int call_cif(cdata &fud, lua_State *L, std::size_t largs);
+ 
+ enum conv_rule {
+diff --git a/src/ffilib.cc b/src/ffilib.cc
+index 390adfe..efa16c8 100644
+--- a/src/ffilib.cc
++++ b/src/ffilib.cc
+@@ -152,13 +152,13 @@ struct cdata_meta {
+                     buf, sizeof(buf), *static_cast<unsigned long long *>(val)
+                 );
+                 std::memcpy(&buf[written], "ULL", 4);
+-                written += 4;
++                written += 3;
+             } else {
+                 written = util::write_i(
+                     buf, sizeof(buf), *static_cast<long long *>(val)
+                 );
+                 std::memcpy(&buf[written], "LL", 3);
+-                written += 3;
++                written += 2;
+             }
+             lua_pushlstring(L, buf, written);
+             return 1;
+@@ -259,7 +259,31 @@ struct cdata_meta {
+         return true;
+     }
+ 
++    /* if it's a plain pointer to a callback, replace it with the callback */
++    static bool find_callback(lua_State *L) {
++        auto &cd = ffi::checkcdata(L, 1);
++        if (cd.decl.closure()) {
++            return true;
++        }
++        if (!cd.decl.callable()) {
++            return false;
++        }
++        void *symp;
++        std::memcpy(&symp, &cd.as<ffi::fdata>().sym, sizeof(void *));
++        ffi::push_callbacks(L);
++        lua_pushlightuserdata(L, symp);
++        lua_rawget(L, -2);
++        lua_remove(L, -2);
++        if (lua_isnil(L, -1)) {
++            lua_pop(L, 1);
++            return false;
++        }
++        lua_replace(L, 1);
++        return true;
++    }
++
+     static int cb_free(lua_State *L) {
++        find_callback(L);
+         auto &cd = ffi::checkcdata(L, 1);
+         luaL_argcheck(L, cd.decl.closure(), 1, "not a callback");
+         auto &fd = cd.as<ffi::fdata>();
+@@ -273,6 +297,7 @@ struct cdata_meta {
+     }
+ 
+     static int cb_set(lua_State *L) {
++        find_callback(L);
+         auto &cd = ffi::checkcdata(L, 1);
+         luaL_argcheck(L, cd.decl.closure(), 1, "not a callback");
+         if (!cd.as<ffi::fdata>().cd) {
+@@ -289,14 +314,17 @@ struct cdata_meta {
+ 
+     static int index(lua_State *L) {
+         auto &cd = ffi::tocdata(L, 1);
+-        if (cd.decl.closure()) {
++        if (
++            cd.decl.closure() ||
++            (!ffi::isctype(cd) && cd.decl.callable() && lua_isstring(L, 2))
++        ) {
+             /* callbacks have some methods */
+             char const *mname = lua_tostring(L, 2);
+             /* if we had more methods, we'd do a table */
+-            if (!std::strcmp(mname, "free")) {
++            if (mname && !std::strcmp(mname, "free")) {
+                 lua_pushcfunction(L, cb_free);
+                 return 1;
+-            } else if (!std::strcmp(mname, "set")) {
++            } else if (mname && !std::strcmp(mname, "set")) {
+                 lua_pushcfunction(L, cb_set);
+                 return 1;
+             } else if (!mname) {
+@@ -717,6 +745,22 @@ struct cdata_meta {
+     static int eq(lua_State *L) {
+         auto *cd1 = ffi::testcval(L, 1);
+         auto *cd2 = ffi::testcval(L, 2);
++        if ((cd1 && lua_isnil(L, 2)) || (cd2 && lua_isnil(L, 1))) {
++            /* as in LuaJIT; needs a Lua which calls this for nil and numbers */
++            auto *cd = cd1 ? cd1 : cd2;
++            lua_pushboolean(
++                L, (cd->gc_ref != lua::CFFI_CTYPE_TAG) &&
++                cd->decl.ptr_like() && !cd->as_deref<void *>()
++            );
++            return 1;
++        }
++        if ((cd1 && lua_isnumber(L, 2)) || (cd2 && lua_isnumber(L, 1))) {
++            auto *cd = cd1 ? cd1 : cd2;
++            if ((cd->gc_ref != lua::CFFI_CTYPE_TAG) && cd->decl.arith()) {
++                arith_64bit_cmp(L, ast::c_expr_binop::EQ);
++                return 1;
++            }
++        }
+         if (!cd1 || !cd2) {
+             /* equality against non-cdata object is always false */
+             lua_pushboolean(L, false);

@@ -1,0 +1,43 @@
+diff --git a/src/core/videosource.cpp b/src/core/videosource.cpp
+index 3045082..a5b4b7d 100644
+--- a/src/core/videosource.cpp
++++ b/src/core/videosource.cpp
+@@ -84,7 +84,24 @@ FFMS_Frame *FFMS_VideoSource::OutputFrame(AVFrame *Frame) {
+     }
+ 
+     if (SWS) {
+-        sws_scale(SWS, Frame->data, Frame->linesize, 0, Frame->height, SWSFrameData, SWSFrameLinesize);
++        // sws_scale() uses one thread only, whatever the context says
++        AVFrame *Scaled = av_frame_alloc();
++        if (Scaled) {
++            Scaled->width = TargetWidth;
++            Scaled->height = TargetHeight;
++            Scaled->format = OutputFormat;
++            for (int i = 0; i < 4; i++) {
++                Scaled->data[i] = SWSFrameData[i];
++                Scaled->linesize[i] = SWSFrameLinesize[i];
++            }
++            // Not to be freed with the frame
++            Scaled->buf[0] = av_buffer_create(SWSFrameData[0], av_image_get_buffer_size(OutputFormat, TargetWidth, TargetHeight, 4),
++                [](void *, uint8_t *) {}, nullptr, 0);
++        }
++        const int Ret = Scaled && Scaled->buf[0] ? sws_scale_frame(SWS, Scaled, Frame) : AVERROR(ENOMEM);
++        av_frame_free(&Scaled);
++        if (Ret < 0)
++            throw FFMS_Exception(FFMS_ERROR_SCALING, FFMS_ERROR_CODEC, "Converting the frame failed");
+         for (int i = 0; i < 4; i++) {
+             LocalFrame.Data[i] = SWSFrameData[i];
+             LocalFrame.Linesize[i] = SWSFrameLinesize[i];
+diff --git a/src/core/videoutils.cpp b/src/core/videoutils.cpp
+index 4b5b1fd..82e7d6c 100644
+--- a/src/core/videoutils.cpp
++++ b/src/core/videoutils.cpp
+@@ -51,6 +51,8 @@ SwsContext *GetSwsContext(int SrcW, int SrcH, AVPixelFormat SrcFormat, int SrcCo
+     av_opt_set_int(Context, "dst_range", DstRange, 0);
+     av_opt_set_int(Context, "src_format", SrcFormat, 0);
+     av_opt_set_int(Context, "dst_format", DstFormat, 0);
++    if (int64_t(SrcW) * SrcH >= 1280 * 720)
++        av_opt_set_int(Context, "threads", 4, 0);
+ 
+     sws_setColorspaceDetails(Context,
+         sws_getCoefficients(SrcColorSpace), SrcRange,

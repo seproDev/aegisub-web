@@ -1,0 +1,878 @@
+--- a/src/lapi.c
++++ b/src/lapi.c
+@@ -1085,3 +1085,25 @@
+   return name;
+ }
+ 
++
++/* The last two are from Lua 5.2 and only for functions written in Lua */
++static UpVal **upvalref (lua_State *L, int fidx, int n) {
++  Closure *f = clvalue(index2adr(L, fidx));
++  return (f->c.isC || n < 1 || n > f->l.p->nups) ? NULL : &f->l.upvals[n - 1];
++}
++
++
++LUA_API void *lua_upvalueid (lua_State *L, int fidx, int n) {
++  UpVal **up = upvalref(L, fidx, n);
++  return up ? *up : NULL;
++}
++
++
++LUA_API void lua_upvaluejoin (lua_State *L, int fidx1, int n1, int fidx2, int n2) {
++  UpVal **up1 = upvalref(L, fidx1, n1);
++  UpVal **up2 = upvalref(L, fidx2, n2);
++  if (up1 && up2) {
++    *up1 = *up2;
++    luaC_objbarrier(L, clvalue(index2adr(L, fidx1)), *up2);
++  }
++}
+--- a/src/lbaselib.c
++++ b/src/lbaselib.c
+@@ -166,6 +166,14 @@
+ }
+ 
+ 
++static int luaB_rawlen (lua_State *L) {
++  int t = lua_type(L, 1);
++  luaL_argcheck(L, t == LUA_TTABLE || t == LUA_TSTRING, 1, "table or string expected");
++  lua_pushinteger(L, lua_objlen(L, 1));
++  return 1;
++}
++
++
+ static int luaB_rawget (lua_State *L) {
+   luaL_checktype(L, 1, LUA_TTABLE);
+   luaL_checkany(L, 2);
+@@ -235,7 +243,17 @@
+ }
+ 
+ 
++/* `__pairs' and `__ipairs', as in Lua 5.2 */
++static int iteratormeta (lua_State *L, const char *event) {
++  if (!luaL_getmetafield(L, 1, event)) return 0;
++  lua_pushvalue(L, 1);
++  lua_call(L, 1, 3);
++  return 1;
++}
++
++
+ static int luaB_pairs (lua_State *L) {
++  if (iteratormeta(L, "__pairs")) return 3;
+   luaL_checktype(L, 1, LUA_TTABLE);
+   lua_pushvalue(L, lua_upvalueindex(1));  /* return generator, */
+   lua_pushvalue(L, 1);  /* state, */
+@@ -255,6 +273,7 @@
+ 
+ 
+ static int luaB_ipairs (lua_State *L) {
++  if (iteratormeta(L, "__ipairs")) return 3;
+   luaL_checktype(L, 1, LUA_TTABLE);
+   lua_pushvalue(L, lua_upvalueindex(1));  /* return generator, */
+   lua_pushvalue(L, 1);  /* state, */
+@@ -333,8 +352,11 @@
+ 
+ static int luaB_assert (lua_State *L) {
+   luaL_checkany(L, 1);
+-  if (!lua_toboolean(L, 1))
+-    return luaL_error(L, "%s", luaL_optstring(L, 2, "assertion failed!"));
++  if (!lua_toboolean(L, 1)) {
++    if (lua_isnoneornil(L, 2)) return luaL_error(L, "%s", "assertion failed!");
++    lua_settop(L, 2);  /* any value can be the error, as in Lua 5.2 */
++    return lua_error(L);
++  }
+   return lua_gettop(L);
+ }
+ 
+@@ -459,6 +481,7 @@
+   {"pcall", luaB_pcall},
+   {"print", luaB_print},
+   {"rawequal", luaB_rawequal},
++  {"rawlen", luaB_rawlen},
+   {"rawget", luaB_rawget},
+   {"rawset", luaB_rawset},
+   {"select", luaB_select},
+@@ -596,8 +619,13 @@
+ 
+ 
+ static int luaB_corunning (lua_State *L) {
+-  if (lua_pushthread(L))
+-    lua_pushnil(L);  /* main thread is not a coroutine */
++  lua_pushboolean(L, lua_pushthread(L));  /* also for the main thread, as in Lua 5.2 */
++  return 2;
++}
++
++
++static int luaB_coisyieldable (lua_State *L) {
++  lua_pushboolean(L, !lua_pushthread(L));
+   return 1;
+ }
+ 
+@@ -605,6 +633,7 @@
+ static const luaL_Reg co_funcs[] = {
+   {"create", luaB_cocreate},
+   {"resume", luaB_coresume},
++  {"isyieldable", luaB_coisyieldable},
+   {"running", luaB_corunning},
+   {"status", luaB_costatus},
+   {"wrap", luaB_cowrap},
+--- a/src/ldblib.c
++++ b/src/ldblib.c
+@@ -39,8 +39,8 @@
+   luaL_argcheck(L, t == LUA_TNIL || t == LUA_TTABLE, 2,
+                     "nil or table expected");
+   lua_settop(L, 2);
+-  lua_pushboolean(L, lua_setmetatable(L, 1));
+-  return 1;
++  lua_setmetatable(L, 1);
++  return 1;  /* the value, as in Lua 5.2 */
+ }
+ 
+ 
+@@ -128,7 +128,12 @@
+   if (strchr(options, 'l'))
+     settabsi(L, "currentline", ar.currentline);
+   if (strchr(options, 'u'))
++  {
+     settabsi(L, "nups", ar.nups);
++    settabsi(L, "nparams", ar.nparams);
++    lua_pushboolean(L, ar.isvararg);
++    lua_setfield(L, -2, "isvararg");
++  }
+   if (strchr(options, 'n')) {
+     settabss(L, "name", ar.name);
+     settabss(L, "namewhat", ar.namewhat);
+@@ -372,6 +377,29 @@
+ }
+ 
+ 
++static void *checkupvalue (lua_State *L, int f, int n) {
++  void *id;
++  luaL_checktype(L, f, LUA_TFUNCTION);
++  id = lua_upvalueid(L, f, luaL_checkint(L, n));
++  luaL_argcheck(L, id != NULL, n, "invalid upvalue index");
++  return id;
++}
++
++
++static int db_upvalueid (lua_State *L) {
++  lua_pushlightuserdata(L, checkupvalue(L, 1, 2));
++  return 1;
++}
++
++
++static int db_upvaluejoin (lua_State *L) {
++  checkupvalue(L, 1, 2);
++  checkupvalue(L, 3, 4);
++  lua_upvaluejoin(L, 1, lua_tointeger(L, 2), 3, lua_tointeger(L, 4));
++  return 0;
++}
++
++
+ static const luaL_Reg dblib[] = {
+   {"debug", db_debug},
+   {"getfenv", db_getfenv},
+@@ -387,6 +415,8 @@
+   {"setmetatable", db_setmetatable},
+   {"setupvalue", db_setupvalue},
+   {"traceback", db_errorfb},
++  {"upvalueid", db_upvalueid},
++  {"upvaluejoin", db_upvaluejoin},
+   {NULL, NULL}
+ };
+ 
+--- a/src/ldebug.c
++++ b/src/ldebug.c
+@@ -209,6 +209,8 @@
+       }
+       case 'u': {
+         ar->nups = f->c.nupvalues;
++        ar->nparams = f->c.isC ? 0 : f->l.p->numparams;
++        ar->isvararg = f->c.isC || f->l.p->is_vararg;
+         break;
+       }
+       case 'n': {
+--- a/src/liolib.c
++++ b/src/liolib.c
+@@ -232,9 +232,14 @@
+ 
+ 
+ static void aux_lines (lua_State *L, int idx, int toclose) {
++  /* the formats, as for `read', are at 2 and above */
++  int i, n = (lua_gettop(L) - toclose > 1) ? lua_gettop(L) - toclose - 1 : 0;
++  luaL_argcheck(L, n <= 250, 252, "too many arguments");
+   lua_pushvalue(L, idx);
+   lua_pushboolean(L, toclose);  /* close/not close file when finished */
+-  lua_pushcclosure(L, io_readline, 2);
++  lua_pushinteger(L, n);
++  for (i = 0; i < n; i++) lua_pushvalue(L, 2 + i);
++  lua_pushcclosure(L, io_readline, 3 + n);
+ }
+ 
+ 
+@@ -291,7 +296,7 @@
+ }
+ 
+ 
+-static int read_line (lua_State *L, FILE *f) {
++static int read_line (lua_State *L, FILE *f, int chop) {
+   luaL_Buffer b;
+   luaL_buffinit(L, &b);
+   for (;;) {
+@@ -305,7 +310,7 @@
+     if (l == 0 || p[l-1] != '\n')
+       luaL_addsize(&b, l);
+     else {
+-      luaL_addsize(&b, l - 1);  /* do not include `eol' */
++      luaL_addsize(&b, l - chop);  /* without `eol'? */
+       luaL_pushresult(&b);  /* close buffer */
+       return 1;  /* read at least an `eol' */
+     }
+@@ -337,7 +342,7 @@
+   int n;
+   clearerr(f);
+   if (nargs == 0) {  /* no arguments? */
+-    success = read_line(L, f);
++    success = read_line(L, f, 1);
+     n = first+1;  /* to return 1 result */
+   }
+   else {  /* ensure stack space for all results and for auxlib's buffer */
+@@ -350,13 +355,17 @@
+       }
+       else {
+         const char *p = lua_tostring(L, n);
+-        luaL_argcheck(L, p && p[0] == '*', n, "invalid option");
+-        switch (p[1]) {
++        luaL_argcheck(L, p, n, "invalid option");
++        if (*p == '*') p++;  /* optional, as in LuaJIT */
++        switch (*p) {
+           case 'n':  /* number */
+             success = read_number(L, f);
+             break;
+           case 'l':  /* line */
+-            success = read_line(L, f);
++            success = read_line(L, f, 1);
++            break;
++          case 'L':  /* line with its end */
++            success = read_line(L, f, 0);
+             break;
+           case 'a':  /* file */
+             read_chars(L, f, ~((size_t)0));  /* read MAX_SIZE_T chars */
+@@ -390,13 +399,16 @@
+ 
+ static int io_readline (lua_State *L) {
+   FILE *f = *(FILE **)lua_touserdata(L, lua_upvalueindex(1));
+-  int sucess;
++  int i, results, n = (int)lua_tointeger(L, lua_upvalueindex(3));
+   if (f == NULL)  /* file is already closed? */
+     luaL_error(L, "file is already closed");
+-  sucess = read_line(L, f);
++  lua_settop(L, 1);
++  luaL_checkstack(L, n, "too many arguments");
++  for (i = 0; i < n; i++) lua_pushvalue(L, lua_upvalueindex(4 + i));
++  results = g_read(L, f, 2);
+   if (ferror(f))
+     return luaL_error(L, "%s", strerror(errno));
+-  if (sucess) return 1;
++  if (!lua_isnil(L, -results)) return results;
+   else {  /* EOF */
+     if (lua_toboolean(L, lua_upvalueindex(2))) {  /* generator created file? */
+       lua_settop(L, 0);
+@@ -412,6 +424,7 @@
+ 
+ static int g_write (lua_State *L, FILE *f, int arg) {
+   int nargs = lua_gettop(L) - 1;
++  int file = (arg == 1) ? nargs + 1 : 1;  /* `getiofile' has pushed it */
+   int status = 1;
+   for (; nargs--; arg++) {
+     if (lua_type(L, arg) == LUA_TNUMBER) {
+@@ -425,7 +438,9 @@
+       status = status && (fwrite(s, sizeof(char), l, f) == l);
+     }
+   }
+-  return pushresult(L, status, NULL);
++  if (!status) return pushresult(L, status, NULL);
++  lua_pushvalue(L, file);  /* the file itself, as in Lua 5.2 */
++  return 1;
+ }
+ 
+ 
+--- a/src/llex.c
++++ b/src/llex.c
+@@ -39,7 +39,7 @@
+     "end", "false", "for", "function", "if",
+     "in", "local", "nil", "not", "or", "repeat",
+     "return", "then", "true", "until", "while",
+-    "..", "...", "==", ">=", "<=", "~=",
++    "..", "...", "==", ">=", "<=", "~=", "::",
+     "<number>", "<name>", "<string>", "<eof>",
+     NULL
+ };
+@@ -297,6 +297,53 @@
+           case 'r': c = '\r'; break;
+           case 't': c = '\t'; break;
+           case 'v': c = '\v'; break;
++          case 'x': {  /* \xXX, as in Lua 5.2 */
++            int i;
++            c = 0;
++            for (i = 0; i < 2; i++) {
++              next(ls);
++              if (!isxdigit(ls->current))
++                luaX_lexerror(ls, "hexadecimal digit expected", TK_STRING);
++              c = c * 16 + (isdigit(ls->current) ? ls->current - '0'
++                                                 : tolower(ls->current) - 'a' + 10);
++            }
++            break;
++          }
++          case 'u': {  /* \u{XXX}, as in LuaJIT */
++            unsigned long u = 0;
++            next(ls);
++            if (ls->current != '{')
++              luaX_lexerror(ls, "missing '{'", TK_STRING);
++            next(ls);
++            while (isxdigit(ls->current)) {
++              u = u * 16 + (isdigit(ls->current) ? ls->current - '0'
++                                                 : tolower(ls->current) - 'a' + 10);
++              if (u > 0x10FFFF)
++                luaX_lexerror(ls, "UTF-8 value too large", TK_STRING);
++              next(ls);
++            }
++            if (ls->current != '}')
++              luaX_lexerror(ls, "missing '}'", TK_STRING);
++            next(ls);
++            if (u < 0x80) save(ls, (int)u);
++            else {
++              int shift = u < 0x800 ? 6 : u < 0x10000 ? 12 : 18;
++              save(ls, (int)((shift == 6 ? 0xC0 : shift == 12 ? 0xE0 : 0xF0) | (u >> shift)));
++              while (shift > 0) {
++                shift -= 6;
++                save(ls, (int)(0x80 | ((u >> shift) & 0x3F)));
++              }
++            }
++            continue;
++          }
++          case 'z': {  /* skips the following whitespace */
++            next(ls);
++            while (isspace(ls->current)) {
++              if (currIsNewline(ls)) inclinenumber(ls);
++              else next(ls);
++            }
++            continue;
++          }
+           case '\n':  /* go through */
+           case '\r': save(ls, '\n'); inclinenumber(ls); continue;
+           case EOZ: continue;  /* will raise an error next loop */
+@@ -388,6 +435,11 @@
+         if (ls->current != '=') return '~';
+         else { next(ls); return TK_NE; }
+       }
++      case ':': {
++        next(ls);
++        if (ls->current != ':') return ':';
++        else { next(ls); return TK_DBCOLON; }
++      }
+       case '"':
+       case '\'': {
+         read_string(ls, ls->current, seminfo);
+--- a/src/llex.h
++++ b/src/llex.h
+@@ -28,7 +28,7 @@
+   TK_IF, TK_IN, TK_LOCAL, TK_NIL, TK_NOT, TK_OR, TK_REPEAT,
+   TK_RETURN, TK_THEN, TK_TRUE, TK_UNTIL, TK_WHILE,
+   /* other terminal symbols */
+-  TK_CONCAT, TK_DOTS, TK_EQ, TK_GE, TK_LE, TK_NE, TK_NUMBER,
++  TK_CONCAT, TK_DOTS, TK_EQ, TK_GE, TK_LE, TK_NE, TK_DBCOLON, TK_NUMBER,
+   TK_NAME, TK_STRING, TK_EOS
+ };
+ 
+@@ -64,6 +64,7 @@
+   Mbuffer *buff;  /* buffer for tokens */
+   TString *source;  /* current source name */
+   char decpoint;  /* locale decimal point */
++  struct Jumps *jumps;  /* active labels and pending gotos */
+ } LexState;
+ 
+ 
+--- a/src/lparser.c
++++ b/src/lparser.c
+@@ -43,15 +43,41 @@
+   lu_byte nactvar;  /* # active locals outside the breakable structure */
+   lu_byte upval;  /* true if some variable in the block is an upvalue */
+   lu_byte isbreakable;  /* true if `block' is a loop */
++  int firstlabel;  /* first in `LexState.jumps' made in this block */
++  int firstgoto;
+ } BlockCnt;
+ 
+ 
++/*
++** goto and labels, which LuaJIT has. As in Lua 5.2, a label is forgotten at the
++** end of its block, while a goto to a label not seen yet stays pending there and
++** moves to the enclosing block.
++*/
++#define MAXJUMPS	500
++
++typedef struct JumpDesc {
++  TString *name;
++  int pc;  /* position of the label, or of the jump instruction */
++  int line;
++  lu_byte nactvar;  /* # active locals there */
++} JumpDesc;
++
++typedef struct Jumps {
++  int nlabels;
++  int ngotos;
++  JumpDesc labels[MAXJUMPS];
++  JumpDesc gotos[MAXJUMPS];
++} Jumps;
++
++
+ 
+ /*
+ ** prototypes for recursive non-terminal functions
+ */
+ static void chunk (LexState *ls);
+ static void expr (LexState *ls, expdesc *v);
++static int statement (LexState *ls);
++static void solvegotos (FuncState *fs, int firstgoto, int firstlabel);
+ 
+ 
+ static void anchor_token (LexState *ls) {
+@@ -288,14 +314,30 @@
+   bl->nactvar = fs->nactvar;
+   bl->upval = 0;
+   bl->previous = fs->bl;
++  bl->firstlabel = fs->ls->jumps->nlabels;
++  bl->firstgoto = fs->ls->jumps->ngotos;
+   fs->bl = bl;
+   lua_assert(fs->freereg == fs->nactvar);
+ }
+ 
+ 
++/* gotos still pending leave the scope of the block's variables */
++static void leavejumps (LexState *ls, int firstlabel, int firstgoto, int nactvar) {
++  Jumps *jumps = ls->jumps;
++  int i;
++  jumps->nlabels = firstlabel;
++  for (i = firstgoto; i < jumps->ngotos; i++) {
++    if (jumps->gotos[i].nactvar > nactvar)
++      jumps->gotos[i].nactvar = cast_byte(nactvar);
++  }
++}
++
++
+ static void leaveblock (FuncState *fs) {
+   BlockCnt *bl = fs->bl;
++  leavejumps(fs->ls, bl->firstlabel, bl->firstgoto, bl->nactvar);
+   fs->bl = bl->previous;
++  solvegotos(fs, bl->firstgoto, fs->bl ? fs->bl->firstlabel : fs->firstlabel);
+   removevars(fs->ls, bl->nactvar);
+   if (bl->upval)
+     luaK_codeABC(fs, OP_CLOSE, bl->nactvar, 0, 0);
+@@ -341,6 +383,8 @@
+   fs->np = 0;
+   fs->nlocvars = 0;
+   fs->nactvar = 0;
++  fs->firstlabel = ls->jumps->nlabels;
++  fs->firstgoto = ls->jumps->ngotos;
+   fs->bl = NULL;
+   f->source = ls->source;
+   f->maxstacksize = 2;  /* registers 0/1 are always valid */
+@@ -357,6 +401,12 @@
+   lua_State *L = ls->L;
+   FuncState *fs = ls->fs;
+   Proto *f = fs->f;
++  if (ls->jumps->ngotos > fs->firstgoto) {
++    JumpDesc *jump = &ls->jumps->gotos[fs->firstgoto];
++    luaX_lexerror(ls, luaO_pushfstring(L, "no visible label " LUA_QS " for goto at line %d",
++                                       getstr(jump->name), jump->line), 0);
++  }
++  ls->jumps->nlabels = fs->firstlabel;
+   removevars(ls, 0);
+   luaK_ret(fs, 0, 0);  /* final return */
+   luaM_reallocvector(L, f->code, f->sizecode, fs->pc, Instruction);
+@@ -384,6 +434,11 @@
+   struct LexState lexstate;
+   struct FuncState funcstate;
+   lexstate.buff = buff;
++  Udata *u = luaS_newudata(L, sizeof(Jumps), hvalue(gt(L)));
++  setuvalue(L, L->top, u);  /* anchor it */
++  incr_top(L);
++  lexstate.jumps = cast(Jumps *, u + 1);
++  lexstate.jumps->nlabels = lexstate.jumps->ngotos = 0;
+   luaX_setinput(L, &lexstate, z, luaS_new(L, name));
+   open_func(&lexstate, &funcstate);
+   funcstate.f->is_vararg = VARARG_ISVARARG;  /* main func. is always vararg */
+@@ -394,6 +449,7 @@
+   lua_assert(funcstate.prev == NULL);
+   lua_assert(funcstate.f->nups == 0);
+   lua_assert(lexstate.fs == NULL);
++  L->top--;  /* the jumps */
+   return funcstate.f;
+ }
+ 
+@@ -613,8 +669,6 @@
+   int line = ls->linenumber;
+   switch (ls->t.token) {
+     case '(': {  /* funcargs -> `(' [ explist1 ] `)' */
+-      if (line != ls->lastline)
+-        luaX_syntaxerror(ls,"ambiguous syntax (function call x new statement)");
+       luaX_next(ls);
+       if (ls->t.token == ')')  /* arg list is empty? */
+         args.k = VVOID;
+@@ -975,15 +1029,13 @@
+ static void breakstat (LexState *ls) {
+   FuncState *fs = ls->fs;
+   BlockCnt *bl = fs->bl;
+-  int upval = 0;
+-  while (bl && !bl->isbreakable) {
+-    upval |= bl->upval;
++  while (bl && !bl->isbreakable)
+     bl = bl->previous;
+-  }
+   if (!bl)
+     luaX_syntaxerror(ls, "no loop to break");
+-  if (upval)
+-    luaK_codeABC(fs, OP_CLOSE, bl->nactvar, 0, 0);
++  luaK_checkstack(fs, 1);
++  /* always, as a closure further down may have been made already, thanks to goto */
++  luaK_codeABC(fs, OP_CLOSE, bl->nactvar, 0, 0);
+   luaK_concat(fs, &bl->breaklist, luaK_jump(fs));
+ }
+ 
+@@ -1268,6 +1320,101 @@
+ }
+ 
+ 
++static JumpDesc *addjump (LexState *ls, JumpDesc *list, int *n, TString *name, int line, int pc) {
++  JumpDesc *jump = &list[*n];
++  if (*n >= MAXJUMPS)
++    luaX_lexerror(ls, "too many labels or gotos", 0);
++  (*n)++;
++  jump->name = name;
++  jump->line = line;
++  jump->pc = pc;
++  jump->nactvar = ls->fs->nactvar;
++  return jump;
++}
++
++
++/* labels of the current block start at `first' */
++static JumpDesc *findlabel (LexState *ls, TString *name, int first) {
++  int i;
++  for (i = first; i < ls->jumps->nlabels; i++) {
++    if (ls->jumps->labels[i].name == name)
++      return &ls->jumps->labels[i];
++  }
++  return NULL;
++}
++
++
++/*
++** A jump consists of OP_CLOSE and OP_JMP: only at the label is it known which
++** variables go out of scope, and a closure may use them.
++*/
++static void solvegoto (FuncState *fs, JumpDesc *jump, JumpDesc *label) {
++  if (jump->nactvar < label->nactvar)
++    luaX_lexerror(fs->ls, luaO_pushfstring(fs->L,
++      "<goto %s> at line %d jumps into the scope of local " LUA_QS,
++      getstr(jump->name), jump->line, getstr(getlocvar(fs, jump->nactvar).varname)), 0);
++  SETARG_A(fs->f->code[jump->pc - 1], label->nactvar);
++  luaK_patchlist(fs, jump->pc, label->pc);
++}
++
++
++/* solves the pending gotos of a block whose labels are there by now */
++static void solvegotos (FuncState *fs, int firstgoto, int firstlabel) {
++  Jumps *jumps = fs->ls->jumps;
++  int i, n = firstgoto;
++  for (i = firstgoto; i < jumps->ngotos; i++) {
++    JumpDesc *label = findlabel(fs->ls, jumps->gotos[i].name, firstlabel);
++    if (label != NULL)
++      solvegoto(fs, &jumps->gotos[i], label);
++    else
++      jumps->gotos[n++] = jumps->gotos[i];
++  }
++  jumps->ngotos = n;
++}
++
++
++static void gotostat (LexState *ls, int line) {
++  /* stat -> GOTO NAME */
++  FuncState *fs = ls->fs;
++  Jumps *jumps = ls->jumps;
++  TString *name;
++  JumpDesc *label;
++  JumpDesc *jump;
++  luaX_next(ls);  /* skip GOTO */
++  name = str_checkname(ls);
++  luaK_checkstack(fs, 1);  /* luaG_checkcode wants OP_CLOSE to name a valid register */
++  luaK_codeABC(fs, OP_CLOSE, fs->nactvar, 0, 0);
++  jump = addjump(ls, jumps->gotos, &jumps->ngotos, name, line, luaK_jump(fs));
++  label = findlabel(ls, name, fs->bl ? fs->bl->firstlabel : fs->firstlabel);
++  if (label != NULL) {  /* backward jump? */
++    solvegoto(fs, jump, label);
++    jumps->ngotos--;
++  }
++}
++
++
++static void labelstat (LexState *ls, int line) {
++  /* stat -> `::' NAME `::' */
++  FuncState *fs = ls->fs;
++  Jumps *jumps = ls->jumps;
++  TString *name;
++  JumpDesc *label;
++  luaX_next(ls);  /* skip `::' */
++  name = str_checkname(ls);
++  checknext(ls, TK_DBCOLON);
++  label = findlabel(ls, name, fs->bl ? fs->bl->firstlabel : fs->firstlabel);
++  if (label != NULL)
++    luaX_lexerror(ls, luaO_pushfstring(ls->L, "label " LUA_QS " already defined on line %d",
++                                       getstr(name), label->line), 0);
++  label = addjump(ls, jumps->labels, &jumps->nlabels, name, line, luaK_getlabel(fs));
++  while (ls->t.token == ';' || ls->t.token == TK_DBCOLON)  /* skip other void statements */
++    statement(ls);
++  if (block_follow(ls->t.token) && ls->t.token != TK_UNTIL)
++    label->nactvar = fs->bl ? fs->bl->nactvar : 0;  /* locals are already out of scope */
++  solvegotos(fs, fs->bl ? fs->bl->firstgoto : fs->firstgoto, label - jumps->labels);
++}
++
++
+ static int statement (LexState *ls) {
+   int line = ls->linenumber;  /* may be needed for error messages */
+   switch (ls->t.token) {
+@@ -1312,7 +1459,26 @@
+     case TK_BREAK: {  /* stat -> breakstat */
+       luaX_next(ls);  /* skip BREAK */
+       breakstat(ls);
+-      return 1;  /* must be last statement */
++      return 0;
++    }
++    case ';': {  /* stat -> `;' */
++      luaX_next(ls);
++      return 0;
++    }
++    case TK_DBCOLON: {  /* stat -> labelstat */
++      labelstat(ls, line);
++      return 0;
++    }
++    case TK_NAME: {  /* stat -> gotostat; `goto' is no reserved word, as in LuaJIT */
++      if (strcmp(getstr(ls->t.seminfo.ts), "goto") == 0) {
++        luaX_lookahead(ls);
++        if (ls->lookahead.token == TK_NAME) {
++          gotostat(ls, line);
++          return 0;
++        }
++      }
++      exprstat(ls);
++      return 0;
+     }
+     default: {
+       exprstat(ls);
+--- a/src/lparser.h
++++ b/src/lparser.h
+@@ -70,6 +70,8 @@
+   int np;  /* number of elements in `p' */
+   short nlocvars;  /* number of elements in `locvars' */
+   lu_byte nactvar;  /* number of active local variables */
++  int firstlabel;  /* first of this function in `LexState.jumps' */
++  int firstgoto;
+   upvaldesc upvalues[LUAI_MAXUPVALUES];  /* upvalues */
+   unsigned short actvar[LUAI_MAXVARS];  /* declared-variable stack */
+ } FuncState;
+--- a/src/lstrlib.c
++++ b/src/lstrlib.c
+@@ -229,6 +229,7 @@
+     case 'a' : res = isalpha(c); break;
+     case 'c' : res = iscntrl(c); break;
+     case 'd' : res = isdigit(c); break;
++    case 'g' : res = isgraph(c); break;
+     case 'l' : res = islower(c); break;
+     case 'p' : res = ispunct(c); break;
+     case 's' : res = isspace(c); break;
+@@ -498,7 +499,10 @@
+   const char *p = luaL_checklstring(L, 2, &l2);
+   ptrdiff_t init = posrelat(luaL_optinteger(L, 3, 1), l1) - 1;
+   if (init < 0) init = 0;
+-  else if ((size_t)(init) > l1) init = (ptrdiff_t)l1;
++  else if ((size_t)(init) > l1) {
++    lua_pushnil(L);  /* nothing there, as in Lua 5.2 */
++    return 1;
++  }
+   if (find && (lua_toboolean(L, 4) ||  /* explicit request? */
+       strpbrk(p, SPECIALS) == NULL)) {  /* or no special characters? */
+     /* do a plain search */
+@@ -753,6 +757,19 @@
+ }
+ 
+ 
++/* converts the argument in place like `tostring', as `%s' does in Lua 5.2 */
++static const char *tolstring (lua_State *L, int arg, size_t *l) {
++  luaL_checkany(L, arg);
++  if (!lua_isstring(L, arg)) {
++    lua_getglobal(L, "tostring");
++    lua_pushvalue(L, arg);
++    lua_call(L, 1, 1);
++    lua_replace(L, arg);
++  }
++  return luaL_checklstring(L, arg, l);
++}
++
++
+ static int str_format (lua_State *L) {
+   int top = lua_gettop(L);
+   int arg = 1;
+@@ -784,7 +801,9 @@
+         }
+         case 'o':  case 'u':  case 'x':  case 'X': {
+           addintlen(form);
+-          sprintf(buff, form, (unsigned LUA_INTFRM_T)luaL_checknumber(L, arg));
++          double n = luaL_checknumber(L, arg);
++          sprintf(buff, form, n < 0 ? (unsigned LUA_INTFRM_T)(LUA_INTFRM_T)n
++                                    : (unsigned LUA_INTFRM_T)n);
+           break;
+         }
+         case 'e':  case 'E': case 'f':
+@@ -798,7 +817,7 @@
+         }
+         case 's': {
+           size_t l;
+-          const char *s = luaL_checklstring(L, arg, &l);
++          const char *s = tolstring(L, arg, &l);
+           if (!strchr(form, '.') && l >= 100) {
+             /* no precision and string is too long to be formatted;
+                keep original string */
+--- a/src/luaconf.h
++++ b/src/luaconf.h
+@@ -348,7 +348,7 @@
+ ** CHANGE it to 2 if you want the old behaviour, or undefine it to turn
+ ** off the advisory error when nesting [[...]].
+ */
+-#define LUA_COMPAT_LSTR		1
++#undef LUA_COMPAT_LSTR
+ 
+ /*
+ @@ LUA_COMPAT_GFIND controls compatibility with old 'string.gfind' name.
+--- a/src/lua.h
++++ b/src/lua.h
+@@ -337,6 +337,9 @@
+ LUA_API const char *lua_getupvalue (lua_State *L, int funcindex, int n);
+ LUA_API const char *lua_setupvalue (lua_State *L, int funcindex, int n);
+ 
++LUA_API void *lua_upvalueid (lua_State *L, int fidx, int n);
++LUA_API void lua_upvaluejoin (lua_State *L, int fidx1, int n1, int fidx2, int n2);
++
+ LUA_API int lua_sethook (lua_State *L, lua_Hook func, int mask, int count);
+ LUA_API lua_Hook lua_gethook (lua_State *L);
+ LUA_API int lua_gethookmask (lua_State *L);
+@@ -351,6 +354,8 @@
+   const char *source;	/* (S) */
+   int currentline;	/* (l) */
+   int nups;		/* (u) number of upvalues */
++  int nparams;		/* (u) number of parameters */
++  int isvararg;		/* (u) */
+   int linedefined;	/* (S) */
+   int lastlinedefined;	/* (S) */
+   char short_src[LUA_IDSIZE]; /* (S) */
+--- a/src/lvm.c
++++ b/src/lvm.c
+@@ -189,13 +189,11 @@
+ 
+ static int call_orderTM (lua_State *L, const TValue *p1, const TValue *p2,
+                          TMS event) {
+-  const TValue *tm1 = luaT_gettmbyobj(L, p1, event);
+-  const TValue *tm2;
+-  if (ttisnil(tm1)) return -1;  /* no metamethod? */
+-  tm2 = luaT_gettmbyobj(L, p2, event);
+-  if (!luaO_rawequalObj(tm1, tm2))  /* different metamethods? */
+-    return -1;
+-  callTMres(L, L->top, tm1, p1, p2);
++  /* either operand's metamethod will do, as in Lua 5.2 */
++  const TValue *tm = luaT_gettmbyobj(L, p1, event);
++  if (ttisnil(tm)) tm = luaT_gettmbyobj(L, p2, event);
++  if (ttisnil(tm)) return -1;  /* no metamethod? */
++  callTMres(L, L->top, tm, p1, p2);
+   return !l_isfalse(L->top);
+ }
+ 
+@@ -224,11 +222,9 @@
+ 
+ int luaV_lessthan (lua_State *L, const TValue *l, const TValue *r) {
+   int res;
+-  if (ttype(l) != ttype(r))
+-    return luaG_ordererror(L, l, r);
+-  else if (ttisnumber(l))
++  if (ttisnumber(l) && ttisnumber(r))
+     return luai_numlt(nvalue(l), nvalue(r));
+-  else if (ttisstring(l))
++  else if (ttisstring(l) && ttisstring(r))
+     return l_strcmp(rawtsvalue(l), rawtsvalue(r)) < 0;
+   else if ((res = call_orderTM(L, l, r, TM_LT)) != -1)
+     return res;
+@@ -238,11 +234,9 @@
+ 
+ static int lessequal (lua_State *L, const TValue *l, const TValue *r) {
+   int res;
+-  if (ttype(l) != ttype(r))
+-    return luaG_ordererror(L, l, r);
+-  else if (ttisnumber(l))
++  if (ttisnumber(l) && ttisnumber(r))
+     return luai_numle(nvalue(l), nvalue(r));
+-  else if (ttisstring(l))
++  else if (ttisstring(l) && ttisstring(r))
+     return l_strcmp(rawtsvalue(l), rawtsvalue(r)) <= 0;
+   else if ((res = call_orderTM(L, l, r, TM_LE)) != -1)  /* first try `le' */
+     return res;
+@@ -279,6 +273,22 @@
+ }
+ 
+ 
++/*
++** LuaJIT compares null pointers from C to nil and 64 bit integers to numbers,
++** so let the metamethod of the userdata decide
++*/
++int luaV_equaluser (lua_State *L, const TValue *t1, const TValue *t2) {
++  const TValue *u = ttisuserdata(t1) ? t1 : t2;
++  const TValue *other = ttisuserdata(t1) ? t2 : t1;
++  const TValue *tm;
++  if (!ttisnil(other) && !ttisnumber(other)) return 0;
++  tm = luaT_gettmbyobj(L, u, TM_EQ);
++  if (ttisnil(tm)) return 0;
++  callTMres(L, L->top, tm, t1, t2);
++  return !l_isfalse(L->top);
++}
++
++
+ void luaV_concat (lua_State *L, int total, int last) {
+   do {
+     StkId top = L->base + last + 1;
+@@ -515,7 +525,12 @@
+         const TValue *rb = RB(i);
+         switch (ttype(rb)) {
+           case LUA_TTABLE: {
+-            setnvalue(ra, cast_num(luaH_getn(hvalue(rb))));
++            if (ttisnil(luaT_gettmbyobj(L, rb, TM_LEN))) {
++              setnvalue(ra, cast_num(luaH_getn(hvalue(rb))));
++            }
++            else {  /* `__len' of a table, as in Lua 5.2 */
++              Protect(call_binTM(L, rb, luaO_nilobject, ra, TM_LEN));
++            }
+             break;
+           }
+           case LUA_TSTRING: {
+--- a/src/lvm.h
++++ b/src/lvm.h
+@@ -19,11 +19,13 @@
+                          (((o) = luaV_tonumber(o,n)) != NULL))
+ 
+ #define equalobj(L,o1,o2) \
+-	(ttype(o1) == ttype(o2) && luaV_equalval(L, o1, o2))
++	(ttype(o1) == ttype(o2) ? luaV_equalval(L, o1, o2) : \
++	 (ttisuserdata(o1) || ttisuserdata(o2)) && luaV_equaluser(L, o1, o2))
+ 
+ 
+ LUAI_FUNC int luaV_lessthan (lua_State *L, const TValue *l, const TValue *r);
+ LUAI_FUNC int luaV_equalval (lua_State *L, const TValue *t1, const TValue *t2);
++LUAI_FUNC int luaV_equaluser (lua_State *L, const TValue *t1, const TValue *t2);
+ LUAI_FUNC const TValue *luaV_tonumber (const TValue *obj, TValue *n);
+ LUAI_FUNC int luaV_tostring (lua_State *L, StkId obj);
+ LUAI_FUNC void luaV_gettable (lua_State *L, const TValue *t, TValue *key,

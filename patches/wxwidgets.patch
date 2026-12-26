@@ -1,0 +1,4268 @@
+diff --git a/build/wasm/wx-dom.js b/build/wasm/wx-dom.js
+index 5f56088..23bb92d 100644
+--- a/build/wasm/wx-dom.js
++++ b/build/wasm/wx-dom.js
+@@ -76,7 +76,46 @@
+               ENTER: 6, SPIN_UP: 7, SPIN_DOWN: 8, MENU: 9, TOOL: 10,
+               TAB: 11, SCROLL: 12,
+               KEY_UP: 13, KEY_DOWN: 14, KEY_PAGEUP: 15, KEY_PAGEDOWN: 16,
+-              DBLCLICK: 17 };
++              DBLCLICK: 17, MENU_OPEN: 18, FOCUSIN_USER: 19 };
++  var settingFocus = false; // by wx
++  var isMac = /Mac OS X/.test(navigator.userAgent);
++
++  // Ctrl+click on a Mac is a right click. Browsers say so with 'contextmenu' only,
++  // or change the button as well (Firefox).
++  if (isMac) {
++    var ctrlClick = false;
++    ['mousedown', 'mousemove', 'mouseup', 'click'].forEach(function (type) {
++      window.addEventListener(type, function (ev) {
++        if (!ev.isTrusted) return;
++        if (type === 'mousedown') ctrlClick = ev.button === 0 && ev.ctrlKey;
++        if (type === 'mousemove' && !ev.buttons) ctrlClick = false;
++        if (!ctrlClick) return;
++        ev.stopImmediatePropagation();
++        if (type === 'click') return ev.preventDefault();
++        var pressed = type !== 'mouseup';
++        var right = new MouseEvent(type, {
++          bubbles: true, cancelable: true, view: window, detail: ev.detail,
++          clientX: ev.clientX, clientY: ev.clientY, screenX: ev.screenX, screenY: ev.screenY,
++          button: type === 'mousemove' ? 0 : 2, buttons: pressed ? 2 : 0,
++          shiftKey: ev.shiftKey, altKey: ev.altKey, metaKey: ev.metaKey });
++        if (!ev.target.dispatchEvent(right)) ev.preventDefault();
++      }, true);
++    });
++  }
++
++  // Where the user clicked, wx hears of only after what happened before. Until then
++  // the browser is ahead, and wx must not move its focus back.
++  var userFocusPending = 0, userFocusAt = 0;
++  window.wxDomUserFocusPending = function () {
++    if (Date.now() - userFocusAt > 3000) userFocusPending = 0; // got lost
++    return userFocusPending > 0;
++  };
++  function userFocused(domId) {
++    userFocusPending++;
++    userFocusAt = Date.now();
++    dispatch(domId, EVT.FOCUSIN_USER);
++  }
++  window.wxDomUserFocusArrived = function () { userFocusPending = Math.max(0, userFocusPending - 1); };
+   // Navigation keys an <input> does not need for editing, forwarded to wx as
+   // wxEVT_CHAR_HOOK (findings O-2: filter-box Enter/arrows were dead).
+   var NAV_KEY_EVT = { ArrowUp: EVT.KEY_UP, ArrowDown: EVT.KEY_DOWN,
+@@ -101,6 +140,40 @@
+     window.addEventListener('keyup', done, true);
+   }
+ 
++  // Ctrl+V has the browser hand over the clipboard in a paste event, without asking
++  // for permission. It comes after the key, so clipbrd.cpp waits for this promise.
++  window.wxPastedText = null;
++  function pastesNatively(el) {
++    if (!el || el.dataset.wxCanvasText || !isEditable(el)) return false;
++    var ctl = el.closest('.wx-dom-control');
++    return !ctl || !Module._wx_dom_validates(parseInt(ctl.dataset.wxDomId, 10));
++  }
++  window.addEventListener('keydown', function (ev) {
++    var paste = ((ev.ctrlKey || ev.metaKey) && !ev.altKey && !ev.shiftKey &&
++                 (ev.key.toLowerCase() === 'v' || (ev.key > '\x7f' && ev.code === 'KeyV'))) || // on any keyboard
++                (ev.shiftKey && !ev.ctrlKey && !ev.altKey && ev.key === 'Insert');
++    if (!paste || pastesNatively(document.activeElement)) return;
++    var pasted = window.wxPastedText = new Promise(function (resolve) {
++      function done(text) {
++        window.removeEventListener('paste', onPaste, true);
++        clearTimeout(timer);
++        resolve(text);
++        // For the handler of this key only
++        setTimeout(function () { if (window.wxPastedText === pasted) window.wxPastedText = null; }, 1000);
++      }
++      function onPaste(ev) {
++        ev.preventDefault();
++        ev.stopPropagation();
++        done(ev.clipboardData.getData('text/plain'));
++      }
++      var timer = setTimeout(function () { done(null); }, 500);
++      window.addEventListener('paste', onPaste, true);
++    });
++  }, true);
++  // Another program may have copied something since wx did
++  window.wxClipboardIsOurs = false;
++  window.addEventListener('blur', function () { window.wxClipboardIsOurs = false; });
++
+   // Last pointer position in viewport (clientX/Y) coordinates — read by
+   // wxShowContextMenu when DoPopupMenu is invoked "at the mouse" (the KiCad
+   // canvas right-click case passes wxDefaultCoord). Tracked on every pointer
+@@ -144,6 +217,11 @@
+                    ['text', 'password', 'number', 'search'].indexOf(el.type) >= 0));
+   }
+ 
++  // Safari only gives a button or check box the focus on a click if it has a tabindex
++  function focusOnClick(el) {
++    if (el.tagName === 'BUTTON' || /^(checkbox|radio|range)$/.test(el.type)) el.tabIndex = 0;
++  }
++
+   function flexCenter(el) {
+     el.dataset.wxDisplay = 'flex';
+     el.style.display = 'flex';
+@@ -212,6 +290,10 @@
+       case 'slider': {
+         root = document.createElement('input');
+         root.type = 'range';
++        root.style.margin = '0';
++        // typeAttr: vertical or horizontal, with -inverse for the minimum at the bottom/right
++        if (/^vertical/.test(typeAttr)) root.style.writingMode = 'vertical-lr';
++        if (/inverse$/.test(typeAttr)) root.style.direction = 'rtl';
+         break;
+       }
+       case 'scrollbar': {
+@@ -275,7 +357,9 @@
+           var b = document.createElement('button');
+           b.textContent = txt;
+           b.className = cls;
+-          b.style.cssText = 'flex:1;padding:0;margin:0;font-size:7px;' +
++          // Safari doesn't make its own buttons as small as this
++          b.style.cssText = 'appearance:none;border:1px solid #a0a0a0;border-radius:2px;background:#f0f0f0;' +
++                            'flex:1;padding:0;margin:0;font-size:7px;' +
+                             'line-height:1;min-height:0;overflow:hidden;';
+           root.appendChild(b);
+           return b;
+@@ -299,6 +383,10 @@
+         label.style.padding = '0 3px';
+         root.appendChild(label);
+         root.dataset.wxRadioBox = '1';
++        var rows = document.createElement('div');
++        rows.className = 'wx-radio-items';
++        rows.style.cssText = 'display:grid;justify-content:start;';
++        root.appendChild(rows);
+         break;
+       }
+       case 'image': {
+@@ -311,15 +399,20 @@
+         break;
+       }
+       case 'combobox': {
+-        // Editable combo: text input + datalist autocomplete (HTML has no
+-        // native editable select). wxDomSetItems fills the datalist.
+-        root = document.createElement('input');
+-        root.type = 'text';
+-        var dl = document.createElement('datalist');
+-        dl.id = 'wx-datalist-' + nextControlId; // == the domId assigned below
+-        root.setAttribute('list', dl.id);
+-        document.body.appendChild(dl);
+-        root.dataset.wxDatalist = dl.id;
++        // Editable combo: a <select> with a text input over everything but its
++        // arrow. (A datalist would only offer the items matching the text.)
++        root = document.createElement('div');
++        root.dataset.wxCombo = '1';
++        var list = document.createElement('select');
++        list.tabIndex = -1;
++        list.style.cssText = 'display:block;width:100%;height:100%;min-width:5em;margin:0;box-sizing:border-box;font:inherit;';
++        input = document.createElement('input');
++        input.type = 'text';
++        input.style.cssText = 'position:absolute;left:0;top:0;width:calc(100% - 20px);height:100%;' +
++                              'margin:0;box-sizing:border-box;border:1px solid #767676;border-right:none;font:inherit;color:inherit;background-color:inherit;';
++        root.style.backgroundColor = '#ffffff';
++        root.appendChild(list);
++        root.appendChild(input);
+         break;
+       }
+       case 'checklistbox': {
+@@ -347,6 +440,11 @@
+         root.dataset.wxToolBar = '1';
+         root.style.background = '#d4d0c8';
+         flexCenter(root);
++        if (typeAttr === 'vertical') {
++          root.dataset.wxVertical = '1';
++          root.style.flexDirection = 'column';
++          root.style.alignItems = 'stretch';
++        }
+         break;
+       }
+       case 'notebook': {
+@@ -398,6 +496,7 @@
+ 
+     var built = buildControl(type, typeAttr);
+     var el = built.root;
++    [el].concat(Array.from(el.querySelectorAll('button, input'))).forEach(focusOnClick);
+ 
+     var domId = nextControlId++;
+     el.dataset.wxDomId = String(domId);
+@@ -408,7 +507,9 @@
+     el.style.boxSizing = 'border-box';
+     el.style.margin = '0';
+     if (!el.style.padding) el.style.padding = '0';
+-    el.style.overflow = type === 'statbox' ? 'visible' : 'hidden';
++    el.style.overflow = type === 'statbox' ? 'visible' :
++                        ['textarea', 'listbox', 'checklistbox'].indexOf(type) >= 0 ? 'auto' : 'hidden';
++    el.style.resize = 'none'; // its size is up to wx
+     if (el.dataset.wxDisplay === undefined) el.dataset.wxDisplay = '';
+     // wx labels never soft-wrap (the wx sizer sizes them exactly), but
+     // multiline wxStaticText labels DO contain hard \n breaks — 'pre'
+@@ -454,7 +555,12 @@
+         if (isEditable(valueEl)) {
+           window.wxDomEditableFocused = 1;
+         }
+-        dispatch(domId, EVT.FOCUSIN);
++        if (settingFocus) dispatch(domId, EVT.FOCUSIN);
++        else userFocused(domId);
++      });
++      // The browser may still have the focus here when wx is about to move it away
++      el.addEventListener('mousedown', function () {
++        if (el.contains(document.activeElement)) userFocused(domId);
+       });
+       el.addEventListener('focusout', function () {
+         if (isEditable(valueEl)) {
+@@ -466,12 +572,21 @@
+       valueEl.addEventListener('input', function () {
+         dispatch(domId, EVT.INPUT);
+       });
+-      valueEl.addEventListener('change', function () {
+-        dispatch(domId, EVT.CHANGE);
+-      });
++      if (el.dataset.wxCombo) {
++        wireCombo(domId, el, valueEl);
++      } else {
++        valueEl.addEventListener('change', function () {
++          dispatch(domId, EVT.CHANGE);
++        });
++      }
+       if (isEditable(valueEl)) {
+         valueEl.addEventListener('keydown', function (ev) {
+-          if (ev.key === 'Enter' && valueEl.tagName === 'INPUT') {
++          if (Module._wx_dom_validates(domId)) return; // comes back from KeyCallback in app.cpp
++          if (ev.key === 'Enter' && valueEl.tagName === 'INPUT' && !ev.ctrlKey && !ev.metaKey) {
++            // Nor may anything else in the browser see it: by then the focus can be
++            // in another window, on a button or in the editor
++            ev.preventDefault();
++            ev.stopPropagation();
+             swallowEnterKeypress();
+             dispatch(domId, EVT.ENTER);
+           } else if (valueEl.tagName === 'INPUT' && NAV_KEY_EVT[ev.key] &&
+@@ -481,13 +596,8 @@
+             // handler's answer — harmless in a single-line input.
+             dispatch(domId, NAV_KEY_EVT[ev.key]);
+           }
+-          // Typing belongs to the input; don't let the window-level
+-          // Emscripten keyboard handler see it (belt — the C++ callback
+-          // also checks wxDomEditableFocused as suspenders).
+-          ev.stopPropagation();
+-        });
+-        valueEl.addEventListener('keyup', function (ev) {
+-          ev.stopPropagation();
++          // The event goes on to KeyCallback in app.cpp, which leaves typing to
++          // the input and only takes shortcuts, Tab and Escape.
+         });
+       }
+     }
+@@ -497,13 +607,36 @@
+     return domId;
+   };
+ 
++  // Not .text of the options, which is without spaces at the ends
++  function comboIndex(el) {
++    var value = el.querySelector('input').value;
++    return Array.prototype.findIndex.call(el.querySelector('select').options, function (o) { return o.textContent === value; });
++  }
++
++  function wireCombo(domId, el, input) {
++    var list = el.querySelector('select');
++    // The list opens at the item in the text field
++    var sync = function () { list.selectedIndex = comboIndex(el); };
++    list.addEventListener('mousedown', sync);
++    list.addEventListener('change', function () {
++      input.value = list.options[list.selectedIndex].textContent;
++      input.focus();
++      input.select();
++      dispatch(domId, EVT.INPUT);
++      dispatch(domId, EVT.CHANGE);
++    });
++    input.addEventListener('keydown', function (ev) {
++      if (!(ev.altKey && (ev.key === 'ArrowDown' || ev.key === 'ArrowUp')) || !list.showPicker) return;
++      ev.preventDefault();
++      ev.stopPropagation();
++      sync();
++      list.showPicker();
++    });
++  }
++
+   window.wxDomDestroyControl = function (domId) {
+     var el = controls.get(domId);
+     if (el) {
+-      if (el.dataset.wxDatalist) {
+-        var dl = document.getElementById(el.dataset.wxDatalist);
+-        if (dl) dl.remove();
+-      }
+       el.remove();
+       controls.delete(domId);
+       inputs.delete(domId);
+@@ -588,6 +721,33 @@
+     return -1;
+   };
+ 
++  // What the browser does with a key in an <input>, for one which wx got first
++  window.wxDomDefaultTextKey = function (domId, key) {
++    var el = inputs.get(domId) || controls.get(domId);
++    if (!el || el.tagName !== 'INPUT') return;
++    var start = el.selectionStart, end = el.selectionEnd, to;
++    if (el !== document.activeElement && !/^(Arrow|Home|End|Page)/.test(key)) {
++      // The user is in another one already
++      if (key === 'Backspace' && start === end) start = Math.max(0, start - 1);
++      if (key === 'Delete' && start === end) end = end + 1;
++      el.setRangeText(Array.from(key).length === 1 ? key : '', start, end, 'end');
++      dispatch(domId, EVT.INPUT);
++    } else if (key === 'Backspace') document.execCommand('delete');
++    else if (key === 'Delete') document.execCommand('forwardDelete');
++    else if (key === 'ArrowLeft') to = start === end ? Math.max(0, start - 1) : start;
++    else if (key === 'ArrowRight') to = start === end ? end + 1 : end;
++    else if (key === 'Home') to = 0;
++    else if (key === 'End') to = el.value.length;
++    else if (Array.from(key).length === 1) document.execCommand('insertText', false, key);
++    if (to !== undefined) el.setSelectionRange(to, to);
++  };
++
++  // The control which gets the keys in the browser
++  window.wxDomFocusedId = function () {
++    var ctl = document.activeElement && document.activeElement.closest('.wx-dom-control');
++    return ctl ? parseInt(ctl.dataset.wxDomId, 10) : 0;
++  };
++
+   window.wxDomSetSelection = function (domId, start, end) {
+     var el = inputs.get(domId) || controls.get(domId);
+     if (!el || typeof el.setSelectionRange !== 'function') return;
+@@ -595,6 +755,8 @@
+       try { el.setSelectionRange(start, end); } catch (e) { /* unsupported type */ }
+     };
+     apply();
++    // Text appended to a log stays in view
++    if (el.tagName === 'TEXTAREA' && start === end && end === el.value.length) el.scrollTop = el.scrollHeight;
+     // A selection set on a blurred <input> is dropped when the element is
+     // later focused (the browser restores its own caret on focus). KiCad's
+     // dialog select-all-on-open runs while the field is still unfocused and
+@@ -634,16 +796,15 @@
+   window.wxDomSetIntValue = function (domId, value) {
+     var el = inputs.get(domId) || controls.get(domId);
+     if (!el) return;
+-    if (el.tagName === 'SELECT') {
++    var combo = controls.get(domId);
++    if (combo.dataset.wxCombo) {
++      var item = combo.querySelector('select').options[value];
++      if (item) el.value = item.textContent;
++    } else if (el.tagName === 'SELECT') {
+       el.selectedIndex = value;
+     } else if (el.dataset && el.dataset.wxRadioBox) {
+       var radios = el.querySelectorAll('input[type=radio]');
+       if (radios[value]) radios[value].checked = true;
+-    } else if (el.dataset && el.dataset.wxDatalist) {
+-      // combobox selection = the nth datalist option's text
+-      var dl = document.getElementById(el.dataset.wxDatalist);
+-      var opt = dl && dl.options[value];
+-      if (opt) el.value = opt.value;
+     } else if (el.dataset && el.dataset.wxScrollbar) {
+       // scrollbar thumb position (wxScrollBar::SetThumbPosition). Ignore
+       // programmatic moves mid-drag — the user owns the thumb then.
+@@ -662,6 +823,8 @@
+     if (el.dataset && el.dataset.wxScrollbar) {
+       return el._wxSb ? el._wxSb.pos : 0;
+     }
++    if (controls.get(domId).dataset.wxCombo) return comboIndex(controls.get(domId));
++    if (el.dataset.wxMenuBar) return el._wxOpening; // the menu being opened
+     if (el.tagName === 'SELECT') return el.selectedIndex;
+     if (el.dataset && el.dataset.wxRadioBox) {
+       var radios = el.querySelectorAll('input[type=radio]');
+@@ -675,16 +838,6 @@
+       var t = parseInt(el.dataset.wxLastToggled, 10);
+       return isNaN(t) ? -1 : t;
+     }
+-    if (el.dataset && el.dataset.wxDatalist) {
+-      // combobox selection = index of the option matching the current text
+-      var dl = document.getElementById(el.dataset.wxDatalist);
+-      if (dl) {
+-        for (var j = 0; j < dl.options.length; j++) {
+-          if (dl.options[j].value === el.value) return j;
+-        }
+-      }
+-      return -1;
+-    }
+     var v = parseInt(el.value, 10);
+     return isNaN(v) ? 0 : v;
+   };
+@@ -877,24 +1030,21 @@
+     var el = controls.get(domId);
+     if (!el) return;
+     var items = joined === '' ? [] : joined.split('\x1f');
+-    if (el.dataset.wxDatalist) {
+-      var dl = document.getElementById(el.dataset.wxDatalist);
+-      if (dl) {
+-        dl.textContent = '';
+-        items.forEach(function (it) {
+-          var o = document.createElement('option');
+-          o.value = it;
+-          dl.appendChild(o);
+-        });
+-      }
+-    } else if (el.dataset.wxCheckList) {
++    if (el.dataset.wxCheckList) {
+       el.textContent = '';
+       items.forEach(function (it, idx) {
+-        var row = document.createElement('label');
++        var row = document.createElement('div');
+         row.style.cssText =
+           'display:flex;align-items:center;padding:0 2px;white-space:pre;';
++        row.addEventListener('mousedown', function () {
++          if (el._wxSelected === idx) return;
++          window.wxDomSetCheckListSelection(domId, idx);
++          dispatch(domId, EVT.CLICK);
++        });
+         var inp = document.createElement('input');
+         inp.type = 'checkbox';
++        focusOnClick(inp);
++        inp.setAttribute('aria-label', it);
+         inp.style.margin = '0 3px 0 0';
+         inp.addEventListener('change', function () {
+           el.dataset.wxLastToggled = String(idx);
+@@ -906,7 +1056,8 @@
+         row.appendChild(sp);
+         el.appendChild(row);
+       });
+-    } else if (el.tagName === 'SELECT') {
++    } else if (el.tagName === 'SELECT' || el.dataset.wxCombo) {
++      if (el.dataset.wxCombo) el = el.querySelector('select');
+       el.textContent = '';
+       items.forEach(function (it) {
+         var o = document.createElement('option');
+@@ -923,6 +1074,7 @@
+           'display:flex;align-items:center;margin:1px 4px;white-space:pre;';
+         var inp = document.createElement('input');
+         inp.type = 'radio';
++        focusOnClick(inp);
+         inp.name = 'wxradiobox-' + domId;
+         inp.style.margin = '0 3px 0 0';
+         inp.addEventListener('change', function () {
+@@ -932,11 +1084,30 @@
+         sp.textContent = it;
+         row.appendChild(inp);
+         row.appendChild(sp);
+-        el.appendChild(row);
++        el.querySelector('.wx-radio-items').appendChild(row);
+       });
+     }
+   };
+ 
++  // Items go across the columns first, or down the rows first; the other number is 0
++  window.wxDomSetRadioLayout = function (domId, columns, rows) {
++    var el = controls.get(domId);
++    if (!el) return;
++    var items = el.querySelector('.wx-radio-items');
++    items.style.gridTemplateColumns = columns ? 'repeat(' + columns + ', auto)' : '';
++    items.style.gridTemplateRows = rows ? 'repeat(' + rows + ', auto)' : '';
++    items.style.gridAutoFlow = rows ? 'column' : 'row';
++  };
++
++  window.wxDomSetRadioItemState = function (domId, index, enabled, shown) {
++    var el = controls.get(domId);
++    var row = el && el.querySelectorAll('.wx-radio-items > label')[index];
++    if (!row) return;
++    row.firstChild.disabled = !enabled;
++    row.style.color = enabled ? '' : '#808080';
++    row.style.display = shown ? 'flex' : 'none';
++  };
++
+   // Multi-selection (listbox) / per-item checked state (checklistbox):
+   // per-index boolean; "selected" indices returned comma-joined.
+   window.wxDomSetItemSelected = function (domId, index, on) {
+@@ -950,6 +1121,22 @@
+     }
+   };
+ 
++  // The highlighted row, independent of the check marks. -1 for none.
++  window.wxDomSetCheckListSelection = function (domId, index) {
++    var el = controls.get(domId);
++    if (!el) return;
++    el._wxSelected = index;
++    Array.prototype.forEach.call(el.children, function (row, i) {
++      row.style.background = i === index ? '#3875d7' : '';
++      row.style.color = i === index ? '#ffffff' : '';
++      if (i === index) row.scrollIntoView({ block: 'nearest' });
++    });
++  };
++  window.wxDomGetCheckListSelection = function (domId) {
++    var el = controls.get(domId);
++    return el && el._wxSelected !== undefined ? el._wxSelected : -1;
++  };
++
+   // wxListBox::HitTest: the row index under a point given in the control's
+   // own client coordinates (CSS px from its top-left), -1 for none. Rows are
+   // the <option>s of a <select multiple> or the row elements of a checklist;
+@@ -1024,6 +1211,7 @@
+     var el = inputs.get(domId) || root;
+     if (!el) return;
+     if ('disabled' in el) el.disabled = !enabled;
++    if (root && root.dataset.wxCombo) root.querySelector('select').disabled = !enabled;
+     if (root) root.style.opacity = enabled ? '' : '0.5';
+   };
+ 
+@@ -1039,7 +1227,12 @@
+ 
+   window.wxDomFocus = function (domId) {
+     var el = inputs.get(domId) || controls.get(domId);
+-    if (el && document.activeElement !== el) el.focus();
++    if (el && el.dataset.wxRadioBox) el = el.querySelector('input:checked') || el.querySelector('input:enabled');
++    // (the page itself never scrolls)
++    if (!el || document.activeElement === el || window.wxDomUserFocusPending()) return;
++    settingFocus = true;
++    el.focus({ preventScroll: true });
++    settingFocus = false;
+   };
+ 
+   // Counterpart of wxDomFocus for wx focus moving to a canvas-drawn window
+@@ -1047,6 +1240,7 @@
+   // still has it, so keys go back to wx. Controls outside wx-dom (the host
+   // page's own inputs) are never touched.
+   window.wxDomBlurActive = function () {
++    if (window.wxDomUserFocusPending()) return;
+     var ae = document.activeElement;
+     if (ae && ae !== document.body && ae.closest && ae.closest('.wx-dom-control')) {
+       ae.blur();
+@@ -1058,6 +1252,16 @@
+     if (el && cssFont) el.style.font = cssFont;
+   };
+ 
++  // Empty strings mean the default
++  window.wxDomSetColours = function (domId, foreground, background) {
++    var el = controls.get(domId);
++    if (!el) return;
++    el.style.color = foreground;
++    el.style.backgroundColor = background || (el.dataset.wxCombo ? '#ffffff' : '');
++    // Browsers draw another border once an input has its own background
++    if (el.tagName === 'INPUT') el.style.border = background ? '1px solid #767676' : '';
++  };
++
+   window.wxDomSetAriaLabel = function (domId, label) {
+     var el = controls.get(domId);
+     if (el) el.setAttribute('aria-label', label);
+@@ -1104,6 +1308,7 @@
+   }
+ 
+   function closeMenuPopup() {
++    openTitle = null;
+     var dismiss = menuChainDismiss;
+     menuChainDismiss = null;
+     closeMenuFrom(0);
+@@ -1123,12 +1328,84 @@
+     if (!inTitle || menuChainDismiss) closeMenuPopup();
+   }, true);
+ 
++  // The menubar title whose menu is open
++  var openTitle = null;
++
++  function siblingTitle(step) {
++    var titles = Array.from(openTitle.parentNode.querySelectorAll('.wx-menu-title'));
++    return titles[(titles.indexOf(openTitle) + step + titles.length) % titles.length];
++  }
++
++  function highlightRow(level, row) {
++    menuChain[level]._wxRows.forEach(function (r) {
++      var on = r === row;
++      r.style.background = on ? '#000080' : '';
++      r.style.color = on ? '#ffffff' : r._wxEnabled ? '' : '#808080';
++    });
++    menuChain[level]._wxCurrent = row;
++    if (row) row.scrollIntoView({ block: 'nearest' });
++  }
++
++  // Keys while a menu is open. The deepest menu with a highlighted row gets them.
++  function menuKey(key) {
++    var level = menuChain.length - 1;
++    while (level > 0 && !menuChain[level]._wxCurrent) level--;
++    var pop = menuChain[level];
++    var rows = pop._wxRows.filter(function (r) { return r._wxEnabled; });
++    var row = pop._wxCurrent;
++    if (key === 'ArrowDown' || key === 'ArrowUp' || key === 'Home' || key === 'End') {
++      closeMenuFrom(level + 1);
++      if (!rows.length) return true;
++      var at = rows.indexOf(row), last = rows.length - 1;
++      if (key === 'ArrowDown') at = at === last ? 0 : at + 1;
++      else if (key === 'ArrowUp') at = at <= 0 ? last : at - 1;
++      else at = key === 'Home' ? 0 : last;
++      highlightRow(level, rows[at]);
++    } else if (key === 'Enter' || key === ' ' || key === 'ArrowRight') {
++      if (row && row._wxOpenSub) {
++        row._wxOpenSub();
++        highlightRow(level + 1, menuChain[level + 1]._wxRows.find(function (r) { return r._wxEnabled; }));
++      } else if (key !== 'ArrowRight') {
++        if (row) row.click();
++      } else if (openTitle) {
++        siblingTitle(1)._wxOpen(true);
++      }
++    } else if (key === 'ArrowLeft') {
++      if (level > 0) {
++        closeMenuFrom(level);
++      } else if (openTitle) {
++        siblingTitle(-1)._wxOpen(true);
++      }
++    } else if (key === 'Escape') {
++      if (level > 0) closeMenuFrom(level);
++      else closeMenuPopup();
++    } else {
++      return false;
++    }
++    return true;
++  }
++
+   document.addEventListener('keydown', function (ev) {
+-    if (menuChain.length && ev.key === 'Escape') {
+-      ev.stopPropagation();
+-      ev.preventDefault();
++    if (menuChain.length) {
++      if (['Shift', 'Control', 'Alt', 'Meta'].indexOf(ev.key) >= 0) return;
++      // Any other key closes the menu and does what it always does
++      if (!ev.ctrlKey && !ev.metaKey && !ev.altKey && menuKey(ev.key)) {
++        ev.stopPropagation();
++        ev.preventDefault();
++        return;
++      }
+       closeMenuPopup();
+     }
++    if (ev.altKey && !ev.ctrlKey && !ev.metaKey && !ev.shiftKey && !isMac) {
++      var title = Array.from(document.querySelectorAll('.wx-menu-title')).find(function (t) {
++        return t.dataset.wxMnemonic === ev.key.toLowerCase() && t.offsetParent && !t.closest('[inert]');
++      });
++      if (title) {
++        ev.stopPropagation();
++        ev.preventDefault();
++        title._wxOpen(true);
++      }
++    }
+   }, true);
+ 
+   function registryRegister(id, info) {
+@@ -1142,6 +1419,16 @@
+              centerX: r.x + r.width / 2, centerY: r.y + r.height / 2 };
+   }
+ 
++  function macShortcut(keys) {
++    var modifiers = '';
++    [['Alt', '⌥'], ['Shift', '⇧'], ['Ctrl', '⌘']].forEach(function (m) {
++      if (keys.indexOf(m[0] + '-') < 0) return;
++      keys = keys.replace(m[0] + '-', '');
++      modifiers += m[1];
++    });
++    return modifiers + keys.replace('Delete', '⌦').replace('Backspace', '⌫');
++  }
++
+   // A popup at `level` of the chain, closing any at that level or deeper.
+   // place(pop) positions it once it is in the document (sized).
+   function openMenuLevel(level, items, registryParent, font, onChoose, place) {
+@@ -1154,6 +1441,8 @@
+       'border:1px solid #808080;box-shadow:2px 2px 4px rgba(0,0,0,.3);' +
+       'padding:2px;white-space:pre;min-width:120px;left:0;top:0;';
+     if (font) pop.style.font = font;
++    pop._wxRows = [];
++    pop.addEventListener('mousedown', function (ev) { ev.preventDefault(); });
+     buildMenuItemRows(pop, items, registryParent, level, font, onChoose);
+     document.body.appendChild(pop);
+     menuChain.push(pop);
+@@ -1194,6 +1483,13 @@
+                         (it.kind === 'submenu' ? '  ▸' : '');
+       row.style.cssText = 'padding:2px 14px 2px 6px;cursor:default;' +
+                           (it.enabled ? '' : 'color:#808080;');
++      if (it.accel) {
++        var accel = document.createElement('span');
++        accel.className = 'wx-menu-accel';
++        accel.textContent = isMac ? macShortcut(it.accel) : it.accel;
++        accel.style.cssText = 'float:right;padding-left:28px;opacity:.7;';
++        row.insertBefore(accel, row.firstChild);
++      }
+       var subParent = registryParent + ':sub:' + idx;
+       function openSub() {
+         var child = menuChain[level + 1];
+@@ -1206,19 +1502,16 @@
+                       window.innerHeight - sub.offsetHeight);
+           });
+       }
++      row._wxEnabled = it.enabled;
++      if (it.enabled && it.kind === 'submenu') row._wxOpenSub = openSub;
++      pop._wxRows.push(row);
+       row.addEventListener('mouseenter', function () {
+-        if (!it.enabled) {
+-          closeMenuFrom(level + 1);
+-          return;
+-        }
+-        row.style.background = '#000080';
+-        row.style.color = '#ffffff';
+-        if (it.kind === 'submenu') openSub();
++        highlightRow(level, it.enabled ? row : null);
++        if (it.enabled && it.kind === 'submenu') openSub();
+         else closeMenuFrom(level + 1);
+       });
+       row.addEventListener('mouseleave', function () {
+-        row.style.background = '';
+-        row.style.color = '';
++        if (!menuChain[level + 1] && menuChain[level] === pop) highlightRow(level, null);
+       });
+       if (it.enabled) {
+         row.addEventListener('click', function (ev) {
+@@ -1327,6 +1620,15 @@
+     });
+   };
+ 
++  window.wxDomMenuShow = function (domId) {
++    var el = controls.get(domId);
++    var show = el && el._wxShow;
++    if (!show) return;
++    el._wxShow = null;
++    window.wxDomTooltipHide();
++    show();
++  };
++
+   // structureJson: [{title, items:[...]}, ...] (schema above)
+   window.wxDomMenuSetStructure = function (domId, structureJson) {
+     var el = controls.get(domId);
+@@ -1338,6 +1640,10 @@
+       console.error('wxDomMenuSetStructure: bad JSON: ' + e.message);
+       return;
+     }
++    var titles = JSON.stringify(menus.map(function (m) { return [m.title, m.mnemonic]; }));
++    el._wxMenus = menus;
++    if (el._wxTitles === titles) return; // only items, which are read when a menu is opened
++    el._wxTitles = titles;
+     el.textContent = '';
+     closeMenuPopup();
+     menus.forEach(function (m, idx) {
+@@ -1347,15 +1653,34 @@
+       btn.style.cssText =
+         'border:none;background:transparent;padding:2px 8px;margin:0;' +
+         'font:inherit;white-space:pre;';
+-      btn.addEventListener('mousedown', function (ev) { ev.stopPropagation(); });
++      // The focus stays where it is, for typing on after using a menu
++      btn.addEventListener('mousedown', function (ev) { ev.preventDefault(); ev.stopPropagation(); });
+       btn.addEventListener('click', function (ev) {
+         ev.stopPropagation();
+-        if (menuChain.length) {
+-          closeMenuPopup();
+-        } else {
+-          showMenuPopup(domId, btn, m.items || [], domId + ':' + idx);
+-        }
++        // The click may have been meant for the menu which was open until now
++        if (openTitle !== btn) btn._wxOpen(false);
++        else if (Date.now() - btn._wxPointedAt > 500) closeMenuPopup();
+       });
++      // With a menu open, pointing at another one opens that instead
++      btn.addEventListener('mouseenter', function () {
++        if (!openTitle || openTitle === btn) return;
++        btn._wxOpen(false);
++        btn._wxPointedAt = Date.now();
++      });
++      btn._wxPointedAt = 0;
++      btn.dataset.wxMnemonic = m.mnemonic;
++      // wx gets to update the items first, and then calls wxDomMenuShow
++      btn._wxOpen = function (byKey) {
++        openTitle = btn;
++        el._wxShow = function () {
++          if (openTitle !== btn) return;
++          showMenuPopup(domId, btn, el._wxMenus[idx].items || [], domId + ':' + idx);
++          openTitle = btn;
++          if (byKey) menuKey('Home');
++        };
++        el._wxOpening = idx;
++        dispatch(domId, EVT.MENU_OPEN);
++      };
+       el.appendChild(btn);
+       requestAnimationFrame(function () {
+         registryRegister(domId + ':menubartitle:' + idx, Object.assign({
+@@ -1384,7 +1709,9 @@
+       if (t.kind === 'separator') {
+         var sep = document.createElement('div');
+         sep.style.cssText =
+-          'border-left:1px solid #808080;align-self:stretch;margin:1px 3px;';
++          (el.dataset.wxVertical ? 'border-top' : 'border-left') +
++          ':1px solid #808080;align-self:stretch;margin:' +
++          (el.dataset.wxVertical ? '3px 1px;' : '1px 3px;');
+         el.appendChild(sep);
+         return;
+       }
+@@ -1409,6 +1736,7 @@
+       // Styling hook only (dark theme CSS keys off it) — the light look
+       // stays inline above.
+       if (t.toggled) btn.dataset.wxToggled = '1';
++      btn.addEventListener('mousedown', function (ev) { ev.preventDefault(); }); // keeps the focus
+       btn.addEventListener('click', function (ev) {
+         ev.stopPropagation();
+         el.dataset.wxLastCommand = String(t.id);
+@@ -1496,12 +1824,10 @@
+         return;
+       }
+ 
+-      // text fields: plain <input type=text|password> (a datalist combo
+-      // is not a textctrl) and <textarea>
++      // text fields: plain <input type=text|password> and <textarea>
+       var isText = el.tagName === 'TEXTAREA' ||
+                    (el.tagName === 'INPUT' &&
+-                    (el.type === 'text' || el.type === 'password') &&
+-                    !el.hasAttribute('list'));
++                    (el.type === 'text' || el.type === 'password'));
+       if (isText) {
+         registryRegister(domId + ':textctrl:0', Object.assign({
+           elementType: 'textctrl',
+@@ -1593,6 +1919,10 @@
+     }
+ 
+     var clone = el.cloneNode(true); // copies inline styles incl. font
++    // A checked radio in the clone would uncheck the original, being in the same group
++    [clone].concat(Array.from(clone.querySelectorAll('input'))).forEach(function (n) {
++      n.removeAttribute('name');
++    });
+     clone.style.display = el.dataset.wxDisplay || 'block';
+     clone.style.position = 'static';
+     clone.style.width = 'auto';
+@@ -1626,7 +1956,7 @@
+       tooltipEl.style.cssText =
+         'position:fixed;z-index:20000;display:none;' +
+         'background:#ffffe1;color:#000;border:1px solid #000;' +
+-        'padding:2px 4px;font:12px sans-serif;white-space:pre;' +
++        'padding:2px 4px;font:12px sans-serif;white-space:pre-wrap;' +
+         'pointer-events:none;max-width:400px;';
+       document.body.appendChild(tooltipEl);
+     }
+@@ -1681,7 +2011,7 @@
+       if (tooltipHoverTimer) clearTimeout(tooltipHoverTimer);
+       tooltipHoverTimer = setTimeout(function () {
+         var text = getText();
+-        if (!text) return;
++        if (!text || el.closest('[inert]')) return;
+         var c = Module['canvas'];
+         var base = c ? c.getBoundingClientRect() : { left: 0, top: 0 };
+         window.wxDomTooltipShow(text,
+@@ -1694,6 +2024,26 @@
+     });
+   }
+ 
++  // The line shown while dragging a sash. Like an inverted one, drawing it
++  // again at the same place removes it.
++  var sashTracker = null;
++  window.wxDomSashTracker = function (x1, y1, x2, y2) {
++    if (!sashTracker) {
++      sashTracker = document.createElement('div');
++      sashTracker.style.cssText = 'position:fixed;z-index:9000;background:#000;opacity:.6;pointer-events:none;display:none;';
++      document.body.appendChild(sashTracker);
++    }
++    var at = [x1, y1, x2, y2].join();
++    var shown = sashTracker.dataset.at === at;
++    sashTracker.dataset.at = shown ? '' : at;
++    var c = Module['canvas'].getBoundingClientRect();
++    sashTracker.style.display = shown ? 'none' : 'block';
++    sashTracker.style.left = c.left + Math.min(x1, x2) + 'px';
++    sashTracker.style.top = c.top + Math.min(y1, y2) + 'px';
++    sashTracker.style.width = Math.max(2, Math.abs(x2 - x1)) + 'px';
++    sashTracker.style.height = Math.max(2, Math.abs(y2 - y1)) + 'px';
++  };
++
+   // ========== Input forwarding: DOM layer → wx pipeline ==========
+   //
+   // The wx mouse pipeline (hit-testing, ENTER/LEAVE hover synthesis,
+@@ -1717,7 +2067,10 @@
+   // intentionally opt out of forwarding.
+ 
+   var canvasRect = null;
+-  window.addEventListener('resize', function () { canvasRect = null; });
++  window.addEventListener('resize', function () {
++    canvasRect = null;
++    closeMenuPopup();
++  });
+ 
+   function wxForwardMouse(ev, kind, deltaY, deltaX) {
+     var c = Module['canvas'];
+@@ -1741,9 +2094,12 @@
+ 
+   function forwardTarget(ev) {
+     var t = ev.target;
+-    if (!t || t === Module['canvas'] || !t.closest) return null;
++    if (!t || t === Module['canvas']) return null;
++    // Anything else while a button is held down, also outside of the page
++    var other = pressedOnWx ? document.body : null;
++    if (!t.closest) return other;
+     if (t.closest('.wx-menu-popup')) return null;
+-    return t.closest('.wx-dom-control');
++    return t.closest('.wx-dom-control') || other;
+   }
+ 
+   // Track the pointer everywhere (capture phase, including over the GAL
+@@ -1754,10 +2110,35 @@
+     lastPointerClientY = ev.clientY;
+   }
+   document.addEventListener('mousemove', trackPointer, true);
++  // How far the wheel was turned, 120 being one notch as in wx. The pixels in
++  // deltaY depend on the browser and the system. Read by mouse.cpp.
++  window.addEventListener('wheel', function (ev) {
++    window.wxWheelRotation = [-ev.wheelDeltaX, ev.wheelDeltaY];
++    // Pinching on a touchpad arrives as Ctrl and the wheel, in tiny steps which would
++    // each count as a notch. This way the video grows about as much as the fingers move.
++    if (ev.ctrlKey && ev.deltaMode === 0 && Math.abs(ev.deltaY) < 50 && (Math.abs(ev.wheelDeltaY) >= 120 || !ev.isTrusted))
++      window.wxWheelRotation = [0, Math.round(-ev.deltaY * 4.6) || -Math.sign(ev.deltaY)];
++  }, { capture: true, passive: true });
++  // Safari has events of its own for it
++  var pinchScale = 1;
++  document.addEventListener('gesturestart', function (ev) { ev.preventDefault(); pinchScale = 1; });
++  document.addEventListener('gesturechange', function (ev) {
++    ev.preventDefault();
++    var deltaY = -100 * Math.log(ev.scale / pinchScale);
++    if (Math.abs(deltaY) < 0.5) return;
++    pinchScale = ev.scale;
++    ev.target.dispatchEvent(new WheelEvent('wheel', {
++      bubbles: true, cancelable: true, view: window, ctrlKey: true, deltaY: deltaY, clientX: ev.clientX, clientY: ev.clientY }));
++  });
+   document.addEventListener('mousedown', trackPointer, true);
+   document.addEventListener('contextmenu', trackPointer, true);
+ 
+   document.addEventListener('mousemove', function (ev) {
++    // The browser may miss a release outside of its window
++    if (pressedOnWx && !(ev.buttons & 1)) {
++      pressedOnWx = false;
++      wxForwardMouse(ev, 3, 0);
++    }
+     if (forwardTarget(ev)) wxForwardMouse(ev, 1, 0);
+   });
+ 
+@@ -1765,8 +2146,13 @@
+     return !!(ctl.dataset.wxPassive || ctl.dataset.wxForwardLeft);
+   }
+ 
++  // Pressed on a canvas-drawn window, which may have captured the mouse: it
++  // has to hear of the release wherever that happens
++  var pressedOnWx = false;
++
+   document.addEventListener('mousedown', function (ev) {
+     var ctl = forwardTarget(ev);
++    if (ev.button === 0) pressedOnWx = ctl ? forwardsLeft(ctl) : ev.target === Module['canvas'] || ev.target.tagName === 'CANVAS';
+     if (!ctl) return;
+     if (ev.button !== 0 || forwardsLeft(ctl)) wxForwardMouse(ev, 2, 0);
+   });
+@@ -1774,7 +2160,10 @@
+   document.addEventListener('mouseup', function (ev) {
+     var ctl = forwardTarget(ev);
+     if (!ctl) return;
+-    if (ev.button !== 0 || forwardsLeft(ctl)) wxForwardMouse(ev, 3, 0);
++    if (ev.button !== 0 || forwardsLeft(ctl) || pressedOnWx) wxForwardMouse(ev, 3, 0);
++  });
++  document.addEventListener('mouseup', function (ev) {
++    if (ev.button === 0) pressedOnWx = false;
+   });
+ 
+   document.addEventListener('wheel', function (ev) {
+@@ -1804,7 +2193,8 @@
+     var editable = t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' ||
+                          t.isContentEditable);
+     // wx already received the right-click via the forwarded mousedown/up;
+-    // suppress the browser menu except over editables (keep native paste).
+-    if (!editable) ev.preventDefault();
++    // suppress the browser menu except over editables (keep native paste),
++    // unless they get their keys, and with that their menu, from wx.
++    if (!editable || Module._wx_dom_validates(parseInt(ctl.dataset.wxDomId, 10)) === 2) ev.preventDefault();
+   });
+ })();
+diff --git a/build/wasm/wx.js b/build/wasm/wx.js
+index 931abc7..f819b31 100644
+--- a/build/wasm/wx.js
++++ b/build/wasm/wx.js
+@@ -450,6 +450,7 @@ if (typeof navigator !== 'undefined') {
+     }
+     if (!OPENABLE_URL.test(s)) {
+       console.warn('[wx] not opening a link that is not http, https or mailto: ' + s.slice(0, 60));
++      if (Module.notify) Module.notify('This address does not open in a browser: ' + s.slice(0, 60));
+       return;
+     }
+     window.open(s, '_blank', 'noopener');
+@@ -481,6 +482,27 @@ if (typeof navigator !== 'undefined') {
+     return displayScaleFactor;
+   };
+ 
++  // The page was zoomed, or moved to a screen with another scale
++  var updateDisplayScale = function () {
++    displayScaleFactor = null;
++    windowMap.forEach(function (d, id) {
++      if (d.wxRect) setWindowRect.apply(null, [id].concat(d.wxRect));
++    });
++    glCanvasMap.forEach(function (c, id) {
++      if (c.wxRect) setGLCanvasRect.apply(null, [id].concat(c.wxRect));
++    });
++  };
++
++  // Moving the page to another screen isn't a resize for the browser
++  if (typeof matchMedia === 'function') {
++    (function watchScale() {
++      matchMedia('(resolution: ' + window.devicePixelRatio + 'dppx)').addEventListener('change', function () {
++        watchScale();
++        window.dispatchEvent(new Event('resize'));
++      }, { once: true });
++    })();
++  }
++
+   // wx "screen" coords are #canvas-relative CSS px (the mouse-ingress and
+   // element-registry contract: emscripten targetX/Y and wx-dom's forwarded
+   // events are both computed against #canvas). Positioned window elements
+@@ -554,7 +576,7 @@ if (typeof navigator !== 'undefined') {
+         '  position: absolute;',
+         '  pointer-events: none;',
+         '  z-index: 10;',
+-        '  background-color: black;',
++        '  background-color: #d4d0c8;', // until it was painted
+         '  overflow: hidden;',
+         '  width: 0;',
+         '  height: 0;',
+@@ -715,7 +737,6 @@ if (typeof navigator !== 'undefined') {
+       canvas: canvas,
+       width: 0,
+       height: 0,
+-      imageData: null,
+       context: null
+     });
+ 
+@@ -758,6 +779,15 @@ if (typeof navigator !== 'undefined') {
+     };
+   }
+ 
++  // A modal dialog keeps input from this window (src/wasm/dialog.cpp)
++  var setWindowBlocked = function (id, blocked) {
++    var windowData = windowMap.get(id);
++    if (!windowData) return;
++    windowData.blocked = blocked;
++    if (blocked) window.wxDomTooltipHide();
++    recomputeModalBarrier();
++  };
++
+   var setWindowVisibility = function (id, isVisible) {
+     //console.log('setWindowVisibility: ' + id + ': ' + isVisible);
+ 
+@@ -786,6 +816,7 @@ if (typeof navigator !== 'undefined') {
+     }
+     window.style.width = width + 'px';
+     window.style.height = height + 'px';
++    windowData.wxRect = [x, y, width, height];
+ 
+     // A moved/resized window changes which main-frame controls it shadows.
+     wxScheduleBarrierRecompute();
+@@ -809,7 +840,7 @@ if (typeof navigator !== 'undefined') {
+       // Everything below the guard must run UNCONDITIONALLY: a freshly created
+       // window's canvas defaults to 300x150, so when a modal's first
+       // setWindowRect happens to match that size the guard is false — and if the
+-      // context/imageData init lived inside the guard, windowData.context would
++      // context init lived inside the guard, windowData.context would
+       // stay null and the next paint (createWindowContext) would throw
+       // "Cannot read properties of null (reading 'depth')", cancelling the modal.
+       if (canvas.width !== newWidth || canvas.height !== newHeight) {
+@@ -822,12 +853,6 @@ if (typeof navigator !== 'undefined') {
+       windowData.width = canvas.width;
+       windowData.height = canvas.height;
+ 
+-      if (windowData.width > 0 && windowData.height > 0) {
+-        windowData.imageData = new ImageData(windowData.width, windowData.height);
+-      } else {
+-        windowData.imageData = null;
+-      }
+-
+       var ctx = canvas.getContext('2d');
+       ctx.lineJoin = "round";
+       ctx.lineCap = "round";
+@@ -1107,6 +1132,9 @@ if (typeof navigator !== 'undefined') {
+ 
+     var windowData = windowMap.get(id);
+     windowData.window.style.zIndex = zIndex;
++    glCanvasMap.forEach(function (c) {
++      if (c.wxWindowId === id) c.style.zIndex = zIndex;
++    });
+   };
+ 
+   var raiseWindow = function (id) {
+@@ -1190,11 +1218,11 @@ if (typeof navigator !== 'undefined') {
+       if (el.style.display === 'none') return;
+       var z = parseInt(document.defaultView.getComputedStyle(el).zIndex, 10);
+       if (isNaN(z)) z = 0;
+-      wins.push({ el: el, z: z, rect: el.getBoundingClientRect() });
++      wins.push({ el: el, z: z, rect: el.getBoundingClientRect(), blocked: !!windowData.blocked });
+     });
+ 
+     wins.forEach(function (w) {
+-      var shadowed = wins.some(function (o) {
++      var shadowed = w.blocked || wins.some(function (o) {
+         return o !== w && o.z > w.z && rectsOverlap(o.rect, w.rect);
+       });
+       w.el.classList.toggle('wx-inert', shadowed);
+@@ -1218,8 +1246,8 @@ if (typeof navigator !== 'undefined') {
+       mainData.window.querySelectorAll(
+           '.wx-dom-control, .wx-tab-strip, [data-wx-menu-bar="1"]')
+         .forEach(function (c) {
+-          var covered = false;
+-          if (wins.length) {
++          var covered = !!mainData.blocked;
++          if (!covered && wins.length) {
+             var cr = c.getBoundingClientRect();
+             if (cr.width > 0 && cr.height > 0) {
+               covered = wins.some(function (w) { return rectsOverlap(w.rect, cr); });
+@@ -1385,12 +1413,12 @@ if (typeof navigator !== 'undefined') {
+     bitmap.imageData = imageData;
+     bitmap.imageBitmap = null;
+ 
+-    Module.HEAPU8.set(imageData.data, data);
++    Module.HEAPU8.set(imageData.data, data >>> 0);
+   };
+ 
+   var setBitmapData = function (id, width, height, data, scaleFactor) {
+     var size = 4 * width * height;
+-    var array = new Uint8ClampedArray(Module.HEAPU8.buffer, data, size);
++    var array = new Uint8ClampedArray(Module.HEAPU8.buffer, data >>> 0, size);
+     var imageData = new ImageData(width, height);  
+     imageData.data.set(array);
+ 
+@@ -1513,23 +1541,18 @@ if (typeof navigator !== 'undefined') {
+   var glCanvasMap = new Map();
+   var nextGLCanvasId = 1;
+ 
+-  var createGLCanvas = function (isVisible) {
++  // windowId: the top-level window it is in
++  var createGLCanvas = function (windowId) {
+     var id = nextGLCanvasId++;
+     var canvas = document.createElement('canvas');
+     canvas.id = 'glcanvas-' + id;
+     canvas.className = 'gl-canvas';
+     canvas.style.position = 'absolute';
+     canvas.style.display = 'none';  // Always start hidden until properly positioned
+-    // A GL canvas created while another is already on screen belongs to a SECONDARY
+-    // top-level window (e.g. the 3D viewer). The shared 2D #canvas is painted above
+-    // the GL canvases and is only kept transparent over the MAIN window's canvas
+-    // region, so a secondary GL canvas is otherwise hidden behind #canvas's window
+-    // fill. Lift it above #canvas. (Pop-up menus are DOM and stack above regardless;
+-    // only a modal dialog drawn on #canvas over this canvas would be occluded — rare
+-    // for the 3D viewer.)
+-    var hasVisibleGL = false;
+-    glCanvasMap.forEach(function (c) { if (c.style.display !== 'none') hasVisibleGL = true; });
+-    canvas.style.zIndex = hasVisibleGL ? '2147483647' : '100';
++    // Right above its window: at the same level, but later in the document. The main
++    // window's are below all other windows, also those opened before.
++    canvas.wxWindowId = windowId;
++    canvas.style.zIndex = windowId === 0 ? '0' : windowZ(windowMap.get(windowId).window);
+     canvas.style.pointerEvents = 'none';  // Don't intercept clicks - let main canvas handle events
+     // Remember the WebGL context this canvas gets (emscripten asks for it right after
+     // this call), so that destroyGLCanvas can hand it back to the browser.
+@@ -1563,12 +1586,13 @@ if (typeof navigator !== 'undefined') {
+     canvas.style.left = (x + base.left) + 'px';
+     canvas.style.top = (y + base.top) + 'px';
+     canvas.wxAt = [x, y];  // for wxReanchor
++    canvas.wxRect = [x, y, width, height];
+     canvas.style.width = width + 'px';
+     canvas.style.height = height + 'px';
+ 
+-    var scaleFactor = getDisplayScaleFactor();
+-    var newW = width * scaleFactor;
+-    var newH = height * scaleFactor;
++    var scaleFactor = window.devicePixelRatio;  // see wxGLCanvas::GetContentScaleFactor
++    var newW = Math.floor(width * scaleFactor);
++    var newH = Math.floor(height * scaleFactor);
+     // Only reassign the backing store when the pixel size actually changes:
+     // assigning canvas.width/height clears the GL drawing buffer, which would
+     // blank/flicker the 3D view on every pointermove during a title-bar drag (a
+@@ -1842,7 +1866,7 @@ if (typeof navigator !== 'undefined') {
+     ctx.dashCount = dashCount;
+     var dashes = [];
+     for (var i = 0; i < dashCount; i++) {
+-      dashes.push(Module.HEAP8[dashPtr + i]);
++      dashes.push(Module.HEAP8[(dashPtr >>> 0) + i]);
+     }
+     ctx.setLineDash(dashes);
+   };
+@@ -1901,7 +1925,7 @@ if (typeof navigator !== 'undefined') {
+ 
+     // Read rectangle data from WASM memory (4 ints per rect: x, y, w, h)
+     for (var i = 0; i < rectCount; i++) {
+-      var offset = rectDataPtr / 4 + i * 4;  // Convert byte offset to int offset
++      var offset = (rectDataPtr >>> 2) + i * 4;  // Convert byte offset to int offset
+       var x = Module.HEAP32[offset];
+       var y = Module.HEAP32[offset + 1];
+       var w = Module.HEAP32[offset + 2];
+@@ -2054,7 +2078,7 @@ if (typeof navigator !== 'undefined') {
+     var ctx = getContext(id);
+ 
+     if (n > 0) {
+-      var index = ptr >> 2;
++      var index = ptr >>> 2;
+       var x = Module.HEAP32[index++];
+       var y = Module.HEAP32[index++];
+ 
+@@ -2075,7 +2099,7 @@ if (typeof navigator !== 'undefined') {
+     var ctx = getContext(id);
+ 
+     if (n > 0) {
+-      var index = ptr >> 2;
++      var index = ptr >>> 2;
+       var x = Module.HEAP32[index++];
+       var y = Module.HEAP32[index++];
+ 
+@@ -2204,6 +2228,16 @@ if (typeof navigator !== 'undefined') {
+     return Math.round(textMetrics.width);
+   };
+ 
++  // The width of the text up to and including each of its characters (code points)
++  var measurePartialTexts = function (text, font, widths, count) {
++    offscreenContext.font = font;
++    var end = 0;
++    for (var i = 0; i < count; i++) {
++      end += text.codePointAt(end) > 0xFFFF ? 2 : 1;
++      HEAP32[(widths >>> 2) + i] = Math.round(offscreenContext.measureText(text.slice(0, end)).width);
++    }
++  };
++
+   var rotateAtPoint = function (id, x, y, angle) {
+     var ctx = getContext(id);
+ 
+@@ -2328,7 +2362,7 @@ if (typeof navigator !== 'undefined') {
+   var downloadFile = function (filename, size, data) {
+     var link = document.createElement('a');
+ 
+-    var sharedArray = new Uint8Array(Module.HEAPU8.buffer, data, size);
++    var sharedArray = new Uint8Array(Module.HEAPU8.buffer, data >>> 0, size);
+     // Blob fails when passed SharedArrayBuffer
+     var array = new Uint8Array(sharedArray);
+     var blob = new Blob([array], {type: 'application/octet-stream'});
+diff --git a/include/wx/generic/filedlgg.h b/include/wx/generic/filedlgg.h
+index 9ec1b51..da5c984 100644
+--- a/include/wx/generic/filedlgg.h
++++ b/include/wx/generic/filedlgg.h
+@@ -75,10 +75,18 @@ public:
+     virtual wxString GetPath() const wxOVERRIDE
+         {
+             wxCHECK_MSG( !HasFlag(wxFD_MULTIPLE), wxString(), "When using wxFD_MULTIPLE, must call GetPaths() instead" );
++#ifdef __WXWASM__
++            if ( !m_pickedPaths.empty() ) return m_pickedPaths[0];
++#endif
+             return m_filectrl->GetPath();
+         }
+     virtual void GetPaths(wxArrayString& paths) const wxOVERRIDE
+-        { m_filectrl->GetPaths(paths); }
++        {
++#ifdef __WXWASM__
++            if ( !m_pickedPaths.empty() ) { paths = m_pickedPaths; return; }
++#endif
++            m_filectrl->GetPaths(paths);
++        }
+     virtual wxString GetDirectory() const wxOVERRIDE
+         { return m_filectrl->GetDirectory(); }
+     virtual wxString GetFilename() const wxOVERRIDE
+@@ -118,6 +126,9 @@ protected:
+     void OnUpdateButtonsUI(wxUpdateUIEvent& event);
+ 
+     wxString               m_filterExtension;
++#ifdef __WXWASM__
++    wxArrayString          m_pickedPaths; // chosen in the browser's own file picker
++#endif
+     wxGenericFileCtrl     *m_filectrl;
+     wxBitmapButton        *m_upDirButton;
+     wxBitmapButton        *m_newDirButton;
+diff --git a/include/wx/generic/fontdlgg.h b/include/wx/generic/fontdlgg.h
+index 0df6d3b..70e71e9 100644
+--- a/include/wx/generic/fontdlgg.h
++++ b/include/wx/generic/fontdlgg.h
+@@ -14,7 +14,12 @@
+ #include "wx/gdicmn.h"
+ #include "wx/font.h"
+ 
++#ifdef __WXWASM__
++#include "wx/spinctrl.h"
++#define USE_SPINCTRL_FOR_POINT_SIZE 1
++#else
+ #define USE_SPINCTRL_FOR_POINT_SIZE 0
++#endif
+ 
+ /*
+  * FONT DIALOG
+diff --git a/include/wx/wasm/checklst.h b/include/wx/wasm/checklst.h
+index 25fbfbb..3be552c 100644
+--- a/include/wx/wasm/checklst.h
++++ b/include/wx/wasm/checklst.h
+@@ -53,6 +53,10 @@ protected:
+     virtual const char *WasmDomNodeType() const wxOVERRIDE
+         { return "checklistbox"; }
+ 
++    // the highlighted row; the check marks are separate
++    virtual void WasmSyncSelection() wxOVERRIDE;
++    virtual wxString WasmGetSelectedIndices() const wxOVERRIDE;
++
+     // keep the checked-state cache in sync with the item cache
+     virtual int DoInsertOneItem(const wxString& item, unsigned int pos) wxOVERRIDE;
+     virtual void DoDeleteOneItem(unsigned int pos) wxOVERRIDE;
+diff --git a/include/wx/wasm/dc.h b/include/wx/wasm/dc.h
+index aaaa4ae..7959ef7 100644
+--- a/include/wx/wasm/dc.h
++++ b/include/wx/wasm/dc.h
+@@ -56,6 +56,8 @@ public:
+                                  wxCoord *externalLeading = NULL,
+                                  const wxFont *theFont = NULL) const;
+ 
++    virtual bool DoGetPartialTextExtents(const wxString& text, wxArrayInt& widths) const;
++
+     virtual bool CanDrawBitmap() const;
+     virtual bool CanGetTextExtent() const;
+     virtual int GetDepth() const;
+diff --git a/include/wx/wasm/frame.h b/include/wx/wasm/frame.h
+index 4840a8f..451ff24 100644
+--- a/include/wx/wasm/frame.h
++++ b/include/wx/wasm/frame.h
+@@ -32,6 +32,8 @@ public:
+ 
+     virtual wxPoint GetClientAreaOrigin() const wxOVERRIDE;
+ 
++    virtual void RemoveChild(wxWindowBase *child) wxOVERRIDE;
++
+ #if wxUSE_MENUS
+     virtual void DetachMenuBar() wxOVERRIDE;
+     virtual void AttachMenuBar(wxMenuBar *menubar) wxOVERRIDE;
+diff --git a/include/wx/wasm/glcanvas.h b/include/wx/wasm/glcanvas.h
+index bcd92b6..f779649 100644
+--- a/include/wx/wasm/glcanvas.h
++++ b/include/wx/wasm/glcanvas.h
+@@ -99,8 +99,14 @@ public:
+     const char* GetCanvasTarget() const { return m_canvasTarget.c_str(); }
+ 
+     // Get the WebGL context handle (for use by wxGLContext)
++    // Unlike other windows, whose units are CSS pixels throughout, the drawing
++    // buffer of a GL canvas is in device pixels (setGLCanvasRect in wx.js)
++    virtual double GetContentScaleFactor() const wxOVERRIDE;
++
+     EMSCRIPTEN_WEBGL_CONTEXT_HANDLE GetWebGLContext() const { return m_webglContext; }
+ 
++    virtual void WasmUpdateElementRect() wxOVERRIDE;
++
+     // Override size and visibility handling to update the canvas element
+     virtual bool Show(bool show = true) wxOVERRIDE;
+ 
+diff --git a/include/wx/wasm/listbox.h b/include/wx/wasm/listbox.h
+index 3486a6a..b663576 100644
+--- a/include/wx/wasm/listbox.h
++++ b/include/wx/wasm/listbox.h
+@@ -65,6 +65,7 @@ protected:
+     virtual const char *WasmDomNodeType() const { return "listbox"; }
+ 
+     virtual void DoSetFirstItem(int n) wxOVERRIDE;
++    virtual wxSize DoGetBestSize() const wxOVERRIDE;
+ 
+     // Row under a client point, from the live DOM row geometry.
+     virtual int DoListHitTest(const wxPoint& point) const wxOVERRIDE;
+@@ -90,10 +91,12 @@ protected:
+     wxArrayPtrVoid m_itemsClientData;
+     wxArrayInt     m_itemsSelected;
+ 
+-private:
+     // Push the whole cached item list (+ selection) to the DOM <select>.
+     void WasmSyncItems();
+-    void WasmSyncSelection();
++    virtual void WasmSyncSelection();
++    virtual wxString WasmGetSelectedIndices() const;
++
++private:
+ 
+     wxDECLARE_DYNAMIC_CLASS(wxListBox);
+ };
+diff --git a/include/wx/wasm/menuitem.h b/include/wx/wasm/menuitem.h
+index 7d6b8f6..4391865 100644
+--- a/include/wx/wasm/menuitem.h
++++ b/include/wx/wasm/menuitem.h
+@@ -21,6 +21,8 @@ public:
+                wxItemKind kind = wxITEM_NORMAL,
+                wxMenu *subMenu = NULL);
+ 
++    virtual void Check(bool check = true) wxOVERRIDE;
++
+ private:
+     wxDECLARE_DYNAMIC_CLASS(wxMenuItem);
+ };
+diff --git a/include/wx/wasm/nonownedwnd.h b/include/wx/wasm/nonownedwnd.h
+index 9b76fa8..dd519d7 100644
+--- a/include/wx/wasm/nonownedwnd.h
++++ b/include/wx/wasm/nonownedwnd.h
+@@ -11,6 +11,8 @@
+ 
+ #include <queue>
+ 
++#include "wx/weakref.h"
++
+ class WXDLLIMPEXP_CORE wxNonOwnedWindow : public wxNonOwnedWindowBase
+ {
+ public:
+@@ -66,6 +68,9 @@ private:
+     int m_cssId;
+ 
+     friend class wxApp;
++
++    // had the focus before this window was shown
++    wxWeakRef<wxWindow> m_focusBefore;
+ };
+ 
+ #endif // _WX_WASM_NONOWNEDWND_H_
+diff --git a/include/wx/wasm/private/dom.h b/include/wx/wasm/private/dom.h
+index e92c2d9..19288a1 100644
+--- a/include/wx/wasm/private/dom.h
++++ b/include/wx/wasm/private/dom.h
+@@ -147,6 +147,20 @@ inline void wxDomSetGroupName(int domId, const wxString& name)
+            domId, (const char *)name.utf8_str());
+ }
+ 
++// Presses the button Enter stands for, returns false if there is none
++bool wxWasmActivateDefaultButton(wxWindow *window);
++
++// Arrangement of a radiobox's items, and the state of one of them
++inline void wxDomSetRadioLayout(int domId, int columns, int rows)
++{
++    EM_ASM({ wxDomSetRadioLayout($0, $1, $2); }, domId, columns, rows);
++}
++
++inline void wxDomSetRadioItemState(int domId, int index, bool enabled, bool shown)
++{
++    EM_ASM({ wxDomSetRadioItemState($0, $1, $2, $3); }, domId, index, enabled, shown);
++}
++
+ // Item lists (select/radiobox): pass items joined with the \x1f unit
+ // separator (cannot occur in wx labels).
+ inline void wxDomSetItems(int domId, const wxArrayString& items)
+@@ -298,6 +312,12 @@ inline void wxDomBlurActive()
+ }
+ 
+ // CSS font string — the port's wxFont native info desc IS a CSS font.
++inline void wxDomSetColours(int domId, const wxString& foreground, const wxString& background)
++{
++    EM_ASM({ wxDomSetColours($0, UTF8ToString($1), UTF8ToString($2)); }, domId,
++           (const char *)foreground.utf8_str(), (const char *)background.utf8_str());
++}
++
+ inline void wxDomSetFont(int domId, const wxString& cssFont)
+ {
+     EM_ASM({ wxDomSetFont($0, UTF8ToString($1)); }, domId, (const char *)cssFont.utf8_str());
+diff --git a/include/wx/wasm/private/filepicker.h b/include/wx/wasm/private/filepicker.h
+new file mode 100644
+index 0000000..805cb72
+--- /dev/null
++++ b/include/wx/wasm/private/filepicker.h
+@@ -0,0 +1,27 @@
++///////////////////////////////////////////////////////////////////////////
++// Name:        wx/wasm/private/filepicker.h
++// Purpose:     File dialogs through the browser's own pickers. WASM port only.
++// Licence:     wxWindows licence
++///////////////////////////////////////////////////////////////////////////
++
++#ifndef _WX_WASM_PRIVATE_FILEPICKER_H_
++#define _WX_WASM_PRIVATE_FILEPICKER_H_
++
++#include "wx/arrstr.h"
++#include "wx/string.h"
++
++class WXDLLIMPEXP_FWD_CORE wxWindow;
++
++// The page may provide Module.filePicker with these functions, each of which
++// returns a promise for an array of paths in the virtual filesystem:
++//   open({ accept: [extensions], multiple })
++//   save({ name, types: [{ description, extensions }] })
++//   directory()
++// and hasSave, which says whether save() can show a dialog. Without it the
++// generic dialogs, which browse the virtual filesystem, are used.
++bool wxWasmHasFilePicker();
++wxArrayString wxWasmPickFiles(const wxString& wildcard, bool multiple);
++wxArrayString wxWasmPickSaveFile(wxWindow *parent, const wxString& title, const wxString& name, const wxString& wildcard);
++wxString wxWasmPickDirectory();
++
++#endif // _WX_WASM_PRIVATE_FILEPICKER_H_
+diff --git a/include/wx/wasm/private/modal.h b/include/wx/wasm/private/modal.h
+new file mode 100644
+index 0000000..3c9babf
+--- /dev/null
++++ b/include/wx/wasm/private/modal.h
+@@ -0,0 +1,25 @@
++/////////////////////////////////////////////////////////////////////////////
++// Name:        wx/wasm/private/modal.h
++// Purpose:     Keeps input away from windows behind a modal dialog
++// Licence:     wxWindows licence
++/////////////////////////////////////////////////////////////////////////////
++
++#ifndef _WX_WASM_PRIVATE_MODAL_H_
++#define _WX_WASM_PRIVATE_MODAL_H_
++
++class WXDLLIMPEXP_FWD_CORE wxDialog;
++class WXDLLIMPEXP_FWD_CORE wxWindow;
++
++// Whether a modal dialog keeps this window from getting input. As with
++// wxWindowDisabler, that is every top level window which existed when the
++// dialog was shown, but not the ones opened since. Unlike with it, controls
++// don't change their appearance, as in the native ports.
++bool wxWasmIsBlockedByModal(const wxWindow *window);
++
++// Keeps input away from all windows there are, while waiting without a dialog
++void wxWasmBlockInput(bool block);
++
++// The innermost modal dialog, if any
++wxDialog *wxWasmGetModal();
++
++#endif // _WX_WASM_PRIVATE_MODAL_H_
+diff --git a/include/wx/wasm/radiobox.h b/include/wx/wasm/radiobox.h
+index 00b1a07..286f87c 100644
+--- a/include/wx/wasm/radiobox.h
++++ b/include/wx/wasm/radiobox.h
+@@ -78,6 +78,8 @@ public:
+     virtual void OnDomEvent(wxDomEventKind kind) wxOVERRIDE;
+ 
+ private:
++    void WasmPushItems();
++
+     // Cached items and per-item state until the control becomes a real DOM
+     // element.
+     wxArrayString m_items;
+diff --git a/include/wx/wasm/slider.h b/include/wx/wasm/slider.h
+index 338f35d..762bdde 100644
+--- a/include/wx/wasm/slider.h
++++ b/include/wx/wasm/slider.h
+@@ -47,6 +47,8 @@ public:
+     // wxEVT_SLIDER from the real <input type="range">'s input
+     virtual void OnDomEvent(wxDomEventKind kind) wxOVERRIDE;
+ 
++    void WasmSendScrollEvent(wxEventType type);
++
+ protected:
+     virtual wxSize DoGetBestSize() const wxOVERRIDE;
+ 
+diff --git a/include/wx/wasm/spinbutt.h b/include/wx/wasm/spinbutt.h
+index 825a07b..91420c3 100644
+--- a/include/wx/wasm/spinbutt.h
++++ b/include/wx/wasm/spinbutt.h
+@@ -28,6 +28,9 @@ public:
+     virtual int GetValue() const wxOVERRIDE;
+     virtual void SetValue(int val) wxOVERRIDE;
+ 
++    // The arrows have no keys of their own, Tab skips them
++    virtual bool AcceptsFocus() const wxOVERRIDE { return false; }
++
+     // wxEVT_SPIN_UP/wxEVT_SPIN_DOWN + wxEVT_SPIN from the ▲▼ button pair
+     virtual void OnDomEvent(wxDomEventKind kind) wxOVERRIDE;
+ 
+diff --git a/include/wx/wasm/stattext.h b/include/wx/wasm/stattext.h
+index fca5602..c359d6d 100644
+--- a/include/wx/wasm/stattext.h
++++ b/include/wx/wasm/stattext.h
+@@ -32,6 +32,7 @@ public:
+ protected:
+     virtual wxString WXGetVisibleLabel() const wxOVERRIDE;
+     virtual void WXSetVisibleLabel(const wxString& str) wxOVERRIDE;
++    virtual wxSize DoGetBestSize() const wxOVERRIDE;
+ 
+     // Re-ellipsize the (possibly truncated) label after the sizer assigns the
+     // control its real width. See stattext.cpp for the rationale.
+diff --git a/include/wx/wasm/textctrl.h b/include/wx/wasm/textctrl.h
+index 53c404f..acbdd20 100644
+--- a/include/wx/wasm/textctrl.h
++++ b/include/wx/wasm/textctrl.h
+@@ -46,6 +46,7 @@ public:
+     virtual void OnDomEvent(wxDomEventKind kind) wxOVERRIDE;
+ 
+ protected:
++    virtual wxSize DoGetSizeFromTextSize(int xlen, int ylen = -1) const wxOVERRIDE;
+     // setting the value programmatically resets the modified flag
+     // and pushes the new value into the DOM element
+     virtual void DoSetValue(const wxString& value, int flags = 0) wxOVERRIDE;
+diff --git a/include/wx/wasm/window.h b/include/wx/wasm/window.h
+index dc8adce..8cce06b 100644
+--- a/include/wx/wasm/window.h
++++ b/include/wx/wasm/window.h
+@@ -36,7 +36,11 @@ enum wxDomEventKind
+     wxDOM_EVENT_KEY_PAGEDOWN = 16,
+     // Double-click on a DOM listbox row -> wxEVT_LISTBOX_DCLICK (native
+     // ports fire it; KiCad's filter popups bind it as "accept").
+-    wxDOM_EVENT_DBLCLICK = 17
++    wxDOM_EVENT_DBLCLICK = 17,
++    // A menu of the menu bar is about to be shown
++    wxDOM_EVENT_MENU_OPEN = 18,
++    // As FOCUSIN, but not caused by SetFocus(): the user clicked there
++    wxDOM_EVENT_FOCUSIN_USER = 19
+ };
+ 
+ class WXDLLIMPEXP_CORE wxWindowWasm : public wxWindowBase
+@@ -77,6 +81,8 @@ public:
+                          const wxRect *rect = (const wxRect *) NULL) wxOVERRIDE;
+ 
+     virtual bool SetFont(const wxFont& font) wxOVERRIDE;
++    virtual bool SetForegroundColour(const wxColour& colour) wxOVERRIDE;
++    virtual bool SetBackgroundColour(const wxColour& colour) wxOVERRIDE;
+ 
+     virtual bool SetCursor(const wxCursor &cursor) wxOVERRIDE;
+ 
+@@ -120,6 +126,7 @@ public:
+     // (handled and did not DoAllowNextEvent()), i.e. the control-level
+     // follow-up (wxEVT_TEXT_ENTER) must be suppressed like on native ports.
+     bool WasmSendDomCharHook(int keyCode);
++    void WasmSendDomKey(int keyCode);
+ 
+     // There is no native handle in this port, but common code uses
+     // GetHandle() as an "is the window created?" probe (wxComboCtrlBase::
+@@ -201,8 +208,12 @@ private:
+     int m_scrollThumb[2];
+     int m_scrollRange[2];
+ 
++    // Shows the colours which were set explicitly in the DOM element
++    void UpdateDomColours();
++
+     // JS-side element id for DOM-backed native controls (0 = none).
+     int m_domId;
++    bool m_domHasColours = false;
+ 
+     // JS-side ids of the built-in scrollbar gutter elements rendered along
+     // this window's client edges (index 0 = horizontal, 1 = vertical;
+@@ -218,6 +229,8 @@ private:
+     bool m_domClipped;
+ 
+     void UpdateDomGeometryRecursive(const wxRect *ancestorClip);
++    // For windows with an element which isn't a control
++    virtual void WasmUpdateElementRect() { }
+     void ComputeAncestorClip(wxRect *clip, bool *hasClip);
+ 
+     // Built-in scrollbar gutters (m_scrollbarDom). EnsureScrollbarDom lazily
+diff --git a/src/common/fontdata.cpp b/src/common/fontdata.cpp
+index 34b528b..0378d59 100644
+--- a/src/common/fontdata.cpp
++++ b/src/common/fontdata.cpp
+@@ -80,6 +80,7 @@ wxFont wxGetFontFromUser(wxWindow *parent, const wxFont& fontInit, const wxStrin
+     }
+ 
+     wxFont fontRet;
++    fontRet.UnRef(); // a new font is valid under wasm, but this means nothing was chosen
+     wxFontDialog dialog(parent, data);
+     if (!caption.empty())
+         dialog.SetTitle(caption);
+diff --git a/src/generic/dirdlgg.cpp b/src/generic/dirdlgg.cpp
+index c00c186..765fe91 100644
+--- a/src/generic/dirdlgg.cpp
++++ b/src/generic/dirdlgg.cpp
+@@ -27,6 +27,9 @@
+ 
+ #include "wx/statline.h"
+ #include "wx/dirctrl.h"
++#ifdef __WXWASM__
++#include "wx/wasm/private/filepicker.h"
++#endif
+ #include "wx/generic/dirdlgg.h"
+ #include "wx/artprov.h"
+ #include "wx/menu.h"
+@@ -235,6 +238,14 @@ wxString wxGenericDirDialog::GetPath(void) const
+ 
+ int wxGenericDirDialog::ShowModal()
+ {
++#ifdef __WXWASM__
++    if ( wxWasmHasFilePicker() )
++    {
++        m_path = wxWasmPickDirectory();
++        return m_path.empty() ? wxID_CANCEL : wxID_OK;
++    }
++#endif
++
+     m_input->SetValue( m_path );
+     return wxDialog::ShowModal();
+ }
+diff --git a/src/generic/filedlgg.cpp b/src/generic/filedlgg.cpp
+index 78c7c84..598ced1 100644
+--- a/src/generic/filedlgg.cpp
++++ b/src/generic/filedlgg.cpp
+@@ -43,6 +43,9 @@
+ #include "wx/artprov.h"
+ #include "wx/filefn.h"
+ #include "wx/filectrl.h"
++#ifdef __WXWASM__
++#include "wx/wasm/private/filepicker.h"
++#endif
+ #include "wx/generic/filedlgg.h"
+ #include "wx/debug.h"
+ #include "wx/modalhook.h"
+@@ -291,6 +294,16 @@ int wxGenericFileDialog::ShowModal()
+ {
+     WX_HOOK_MODAL_DIALOG();
+ 
++#ifdef __WXWASM__
++    if ( wxWasmHasFilePicker() )
++    {
++        m_pickedPaths = HasFdFlag(wxFD_SAVE)
++            ? wxWasmPickSaveFile(this, GetTitle(), m_fileName, m_wildCard)
++            : wxWasmPickFiles(m_wildCard, HasFdFlag(wxFD_MULTIPLE));
++        return m_pickedPaths.empty() ? wxID_CANCEL : wxID_OK;
++    }
++#endif
++
+     if (CreateExtraControl())
+     {
+         wxSizer *sizer = GetSizer();
+diff --git a/src/generic/fontdlgg.cpp b/src/generic/fontdlgg.cpp
+index 766be45..c219889 100644
+--- a/src/generic/fontdlgg.cpp
++++ b/src/generic/fontdlgg.cpp
+@@ -36,6 +36,12 @@
+ #include "wx/fontdlg.h"
+ #include "wx/generic/fontdlgg.h"
+ 
++#ifdef __WXWASM__
++// Fonts have names here, which are chosen instead of the family
++#include "wx/combobox.h"
++#include "wx/fontenum.h"
++#endif
++
+ #if USE_SPINCTRL_FOR_POINT_SIZE
+ #include "wx/spinctrl.h"
+ #endif
+@@ -366,7 +372,14 @@ void wxGenericFontDialog::CreateWidgets()
+     wxStaticText* itemStaticText6 = new wxStaticText( this, wxID_STATIC, _("&Font family:"), wxDefaultPosition, wxDefaultSize, 0 );
+     itemBoxSizer5->Add(itemStaticText6, 0, wxALIGN_LEFT|wxLEFT|wxRIGHT|wxTOP, 5);
+ 
++#ifdef __WXWASM__
++    wxArrayString names = wxFontEnumerator::GetFacenames();
++    names.Sort();
++    m_familyChoice = new wxComboBox( this, wxID_FONT_FAMILY, m_dialogFont.GetFaceName(), wxDefaultPosition, wxSize(250, wxDefaultCoord), names );
++    m_familyChoice->Bind(wxEVT_TEXT, &wxGenericFontDialog::OnChangeFont, this);
++#else
+     m_familyChoice = new wxChoice( this, wxID_FONT_FAMILY, wxDefaultPosition, wxDefaultSize, 5, families, 0 );
++#endif
+     m_familyChoice->SetHelpText(_("The font family."));
+     if (ShowToolTips())
+         m_familyChoice->SetToolTip(_("The font family."));
+@@ -487,7 +500,9 @@ void wxGenericFontDialog::CreateWidgets()
+     itemBoxSizer25->Add(itemButton28, 0, wxALIGN_CENTER_VERTICAL|wxALL, 5);
+ #endif
+ 
++#ifndef __WXWASM__
+     m_familyChoice->SetStringSelection( wxFontFamilyIntToString(m_dialogFont.GetFamily()) );
++#endif
+     m_styleChoice->SetStringSelection(wxFontStyleIntToString(m_dialogFont.GetStyle()));
+     m_weightChoice->SetStringSelection(wxFontWeightIntToString(m_dialogFont.GetWeight()));
+ 
+@@ -547,6 +562,10 @@ void wxGenericFontDialog::InitializeFont()
+ 
+     m_dialogFont = wxFont(fontSize, fontFamily, fontStyle,
+                           fontWeight, fontUnderline);
++#ifdef __WXWASM__
++    if (m_fontData.m_initialFont.IsOk())
++        m_dialogFont.SetFaceName(m_fontData.m_initialFont.GetFaceName());
++#endif
+ 
+     if (m_previewer)
+         m_previewer->SetFont(m_dialogFont);
+@@ -561,7 +580,11 @@ void wxGenericFontDialog::DoChangeFont()
+ {
+     if (!m_useEvents) return;
+ 
++#ifdef __WXWASM__
++    wxFontFamily fontFamily = m_dialogFont.GetFamily();
++#else
+     wxFontFamily fontFamily = wxFontFamilyStringToInt(m_familyChoice->GetStringSelection());
++#endif
+     wxFontWeight fontWeight = wxFontWeightStringToInt(m_weightChoice->GetStringSelection());
+     wxFontStyle fontStyle = wxFontStyleStringToInt(m_styleChoice->GetStringSelection());
+ #if USE_SPINCTRL_FOR_POINT_SIZE
+@@ -580,6 +603,9 @@ void wxGenericFontDialog::DoChangeFont()
+     }
+ 
+     m_dialogFont = wxFont(fontSize, fontFamily, fontStyle, fontWeight, (fontUnderline != 0));
++#ifdef __WXWASM__
++    m_dialogFont.SetFaceName(static_cast<wxComboBox *>(m_familyChoice)->GetValue());
++#endif
+     m_previewer->SetFont(m_dialogFont);
+ 
+     if ( m_colourChoice )
+diff --git a/src/generic/sashwin.cpp b/src/generic/sashwin.cpp
+index 85f0b39..6f2bada 100644
+--- a/src/generic/sashwin.cpp
++++ b/src/generic/sashwin.cpp
+@@ -18,6 +18,10 @@
+ 
+ #include "wx/sashwin.h"
+ 
++#ifdef __WXWASM__
++#include <emscripten.h>
++#endif
++
+ #ifndef WX_PRECOMP
+     #include "wx/dialog.h"
+     #include "wx/frame.h"
+@@ -582,6 +586,12 @@ void wxSashWindow::DrawSashTracker(wxSashEdgePosition edge, int x, int y)
+     ClientToScreen(&x1, &y1);
+     ClientToScreen(&x2, &y2);
+ 
++#ifdef __WXWASM__
++    // Controls are drawn above the canvas, and it can't be inverted
++    EM_ASM({ wxDomSashTracker($0, $1, $2, $3); }, x1, y1, x2, y2);
++    return;
++#endif
++
+ #ifdef __WXGTK3__
+     // We need to draw over the parent window, not this one, as we want to
+     // allow the sash go outside of this window.
+diff --git a/src/generic/spinctlg.cpp b/src/generic/spinctlg.cpp
+index 59dea7e..fa08a8f 100644
+--- a/src/generic/spinctlg.cpp
++++ b/src/generic/spinctlg.cpp
+@@ -107,6 +107,20 @@ public:
+         m_spin->ProcessWindowEvent(eventCopy);
+     }
+ 
++    // Enter presses the default button without moving the focus, and that
++    // button has to find what was typed
++    void OnCharHook(wxKeyEvent& event)
++    {
++        if ( event.GetKeyCode() == WXK_RETURN || event.GetKeyCode() == WXK_NUMPAD_ENTER )
++        {
++            wxFocusEvent leaving(wxEVT_KILL_FOCUS, GetId());
++            leaving.SetEventObject(this);
++            m_spin->ProcessWindowEvent(leaving);
++        }
++
++        event.Skip();
++    }
++
+     void OnKillFocus(wxFocusEvent& event)
+     {
+         if (m_spin)
+@@ -143,6 +157,7 @@ wxBEGIN_EVENT_TABLE(wxSpinCtrlTextGeneric, wxTextCtrl)
+     // we're never going to get EVT_TEXT_ENTER in the first place).
+     EVT_TEXT_ENTER(wxID_ANY, wxSpinCtrlTextGeneric::OnTextEvent)
+ 
++    EVT_CHAR_HOOK(wxSpinCtrlTextGeneric::OnCharHook)
+     EVT_KILL_FOCUS(wxSpinCtrlTextGeneric::OnKillFocus)
+ wxEND_EVENT_TABLE()
+ 
+@@ -293,7 +308,17 @@ wxWindowList wxSpinCtrlGenericBase::GetCompositeWindowParts() const
+ 
+ wxSize wxSpinCtrlGenericBase::DoGetBestSize() const
+ {
++#ifdef __WXWASM__
++    // The best size of an <input> has nothing to do with its contents, so make
++    // room for the longer end of the range instead.
++    int xmin, xmax;
++    wxSpinCtrlGenericBase * const self = const_cast<wxSpinCtrlGenericBase *>(this);
++    GetTextExtent(self->DoValueToText(m_min), &xmin, NULL);
++    GetTextExtent(self->DoValueToText(m_max), &xmax, NULL);
++    return DoGetSizeFromTextSize(wxMax(xmin, xmax), -1);
++#else
+     return DoGetSizeFromTextSize(m_textCtrl->GetBestSize().x, -1);
++#endif
+ }
+ 
+ wxSize wxSpinCtrlGenericBase::DoGetSizeFromTextSize(int xlen, int ylen) const
+@@ -448,8 +473,12 @@ void wxSpinCtrlGenericBase::OnTextChar(wxKeyEvent& event)
+         return;
+     }
+ 
++    const int key = event.GetKeyCode();
++    if ( key == WXK_UP || key == WXK_DOWN || key == WXK_PAGEUP || key == WXK_PAGEDOWN )
++        SyncSpinToText(SendEvent_None); // continue from what was typed
++
+     double value = m_value;
+-    switch ( event.GetKeyCode() )
++    switch ( key )
+     {
+         case WXK_UP :
+             value += m_increment;
+@@ -474,8 +503,6 @@ void wxSpinCtrlGenericBase::OnTextChar(wxKeyEvent& event)
+ 
+     value = AdjustToFitInRange(value);
+ 
+-    SyncSpinToText(SendEvent_None);
+-
+     // No need to send event, it was already generated by wxTextCtrl itself.
+     if ( DoSetValue(value, SendEvent_None) )
+         DoSendEvent();
+diff --git a/src/wasm/app.cpp b/src/wasm/app.cpp
+index 3a319d2..876f79d 100644
+--- a/src/wasm/app.cpp
++++ b/src/wasm/app.cpp
+@@ -11,6 +11,9 @@
+ #include "wx/app.h"
+ 
+ #include "wx/apptrait.h"
++#include "wx/button.h"
++#include "wx/dialog.h"
++#include "wx/textctrl.h"
+ #include "wx/dnd.h"
+ #include "wx/frame.h"
+ #include "wx/log.h"
+@@ -22,7 +25,9 @@
+ 
+ #include "wx/private/eventloopsourcesmanager.h"
+ #include "wx/wasm/private/dispatch.h"
++#include "wx/wasm/private/dom.h"
+ #include "wx/wasm/private/mailbox.h"
++#include "wx/wasm/private/modal.h"
+ #include "wx/wasm/private/display.h"
+ 
+ // Defined in evtloop.cpp: run work on an activation that may suspend — plain
+@@ -39,6 +44,7 @@ extern "C" void wxWasmRunOnDispatchContext(void (*fn)(void *), void *arg);
+ #include <string>
+ #include <emscripten/html5.h>
+ 
++extern "C" int wx_dom_validates(int domId); // domevents.cpp
+ void RegisterEmscriptenCallbacks(wxApp* app);
+ void UnregisterEmscriptenCallbacks();
+ 
+@@ -110,6 +116,9 @@ bool wxApp::OnExceptionInMainLoop()
+ // whose paint runs the multi-threaded CPU raytracer. Shared so Paint() can defer it on
+ // the synchronous mouse-button repaint path, mirroring wx_window_resize.
+ extern bool wxWasmWindowHostsGLCanvas(wxWindow* win);
++extern void wxWasmKeepWindowsOnPage();
++extern void wxWasmSyncFocusedText();
++extern wxWindowWasm *wxWasmFindWindowByDomId(int domId);
+ 
+ void wxApp::Paint(bool deferGLCanvasWindows)
+ {
+@@ -228,7 +237,19 @@ bool wxApp::HandleKeyEvent(wxKeyEvent *event)
+ {
+     //printf("HandleKeyEvent: %d\n", event->GetEventType());
+ 
+-    wxWindow *window = wxWindow::FindFocus();
++    // Not FindFocus(), which names the whole list instead of the part which has the focus
++    wxWindow *window = wxWindow::DoFindFocus();
++    if (window == NULL)
++    {
++        // As on the desktop, the active window gets the keys no control wants
++        window = GetTopWindow();
++    }
++    if (window != NULL && wxWasmIsBlockedByModal(window))
++    {
++        window = wxWasmGetModal();
++        if (window != NULL && wxWasmIsBlockedByModal(window))
++            window = NULL;
++    }
+     //printf("KeyEvent: window %p\n", window);
+ 
+     if (window != NULL && window->IsEnabled())
+@@ -282,7 +303,7 @@ bool wxApp::HandleKeyEvent(wxKeyEvent *event)
+ 
+ void wxApp::SendMouseEventToWindow(wxMouseEvent *event, wxWindow *window)
+ {
+-    if (window->IsEnabled())
++    if (window->IsEnabled() && !wxWasmIsBlockedByModal(window))
+     {
+         wxASSERT(window != NULL);
+         wxASSERT(event != NULL);
+@@ -298,7 +319,10 @@ void wxApp::SendMouseEventToWindow(wxMouseEvent *event, wxWindow *window)
+         event->SetEventObject(window);
+         event->SetId(window->GetId());
+ 
+-        window->HandleWindowEvent(*event);
++        // As under Windows, releasing the button asks for a context menu unless
++        // the window did something else with it
++        if (!window->HandleWindowEvent(*event) && event->GetEventType() == wxEVT_RIGHT_UP)
++            window->WXSendContextMenuEvent(mousePosition);
+     }
+ }
+ 
+@@ -382,7 +406,7 @@ void wxApp::ReplayParkedMouseStep()
+     CallAfter(&wxApp::ReplayParkedMouseStep);
+ 
+     wxWindow *target = rec.target;
+-    if (target == NULL || !target->IsEnabled())
++    if (target == NULL || !target->IsEnabled() || wxWasmIsBlockedByModal(target))
+         return;
+ 
+     // KiCad's TOOL_DISPATCHER reads the pointer position and the button
+@@ -459,7 +483,7 @@ void wxApp::HandleMouseEvent(wxMouseEvent *event)
+         UpdateMouseState(*event);
+ 
+         wxWindow *target = GetMouseWindow(event->GetPosition());
+-        if (target == NULL || !target->IsEnabled())
++        if (target == NULL || !target->IsEnabled() || wxWasmIsBlockedByModal(target))
+             return;
+ 
+         const bool isMotion = event->GetEventType() == wxEVT_MOTION;
+@@ -583,7 +607,7 @@ void wxApp::HandleMouseEvent(wxMouseEvent *event)
+                     }
+                 }
+ 
+-                if (g_mouseWindow->IsEnabled() && !toolbarClick)
++                if (g_mouseWindow->IsEnabled() && !wxWasmIsBlockedByModal(g_mouseWindow) && !toolbarClick)
+                 {
+                     g_mouseWindow->SetFocus();
+                 }
+@@ -706,6 +730,8 @@ void wxApp::DispatchMouseWheelEvent(wxMouseEvent *event, const wxPoint& screenPo
+     wxPoint mousePosition = screenPos;
+     event->SetPosition(mousePosition);
+     wxWindow *window = GetMouseWindow(mousePosition);
++    if (window != NULL && wxWasmIsBlockedByModal(window))
++        return;
+ 
+     // Native ports route unhandled wheel events up the window hierarchy
+     // (GTK via GDK propagation, MSW via the focus window): a wheel over a
+@@ -957,6 +983,8 @@ struct wxWasmMouseJob : wxWasmDomJob
+ void wxWasmRunMouseJob(void *arg)
+ {
+     wxWasmMouseJob *job = static_cast<wxWasmMouseJob *>(arg);
++    if (job->event.ButtonDown())
++        wxWasmSyncFocusedText();
+ 
+     if (job->wheel)
+     {
+@@ -1111,7 +1139,7 @@ bool TranslateMenuAccel(const wxKeyEvent &event)
+     wxWindow *top = focus ? wxGetTopLevelParent(focus)
+                           : wxTheApp ? wxTheApp->GetTopWindow() : NULL;
+     wxFrame *frame = wxDynamicCast(top, wxFrame);
+-    if (frame == NULL)
++    if (frame == NULL || wxWasmIsBlockedByModal(frame))
+         return false;
+ 
+     wxMenuBar *menuBar = frame->GetMenuBar();
+@@ -1121,9 +1149,26 @@ bool TranslateMenuAccel(const wxKeyEvent &event)
+ #endif
+ }
+ 
++// Moves the focus, unless the window wants to have the key
++void NavigateByTab(const wxKeyEvent& event)
++{
++    wxWindow *window = wxWindow::FindFocus();
++    if (window == NULL || window->HasFlag(wxWANTS_CHARS) || event.HasModifiers())
++        return;
++
++    window->Navigate(wxNavigationKeyEvent::FromTab |
++                     (event.ShiftDown() ? wxNavigationKeyEvent::IsBackward : wxNavigationKeyEvent::IsForward));
++    // Text is selected, as browsers do themselves
++    EM_ASM({
++        const element = document.activeElement;
++        if (element && element.tagName === 'INPUT' && element.type === 'text') element.select();
++    });
++}
++
+ void wxWasmRunKeyJob(void *arg)
+ {
+     wxWasmKeyJob *job = static_cast<wxWasmKeyJob *>(arg);
++    wxWasmSyncFocusedText();
+     wxApp *app = job->app;
+     wxKeyEvent &event = job->event;
+ 
+@@ -1155,6 +1200,16 @@ void wxWasmRunKeyJob(void *arg)
+             {
+                 // By default, emscripten generates char events
+                 job->preventDefault = app->HandleKeyEvent(&event);
++                if (!job->preventDefault && event.GetKeyCode() == WXK_TAB)
++                {
++                    NavigateByTab(event);
++                    job->preventDefault = true;
++                }
++                else if (!job->preventDefault && !event.HasModifiers() &&
++                         (event.GetKeyCode() == WXK_RETURN || event.GetKeyCode() == WXK_NUMPAD_ENTER))
++                {
++                    job->preventDefault = wxWasmActivateDefaultButton(wxWindow::FindFocus());
++                }
+             }
+         }
+         else
+@@ -1204,7 +1259,8 @@ void wxWasmRunKeyJob(void *arg)
+ // we need: single-character key without Ctrl/Meta/Alt (Shift is fine).
+ bool KeyEventIsPlainPrintable(const EmscriptenKeyboardEvent &ev)
+ {
+-    if (ev.ctrlKey || ev.metaKey || ev.altKey)
++    // Both together are AltGr on Windows. On a Mac, Option alone gives characters.
++    if (ev.metaKey || ev.ctrlKey != (ev.altKey && !(wxGetOsVersion() & wxOS_MAC)))
+         return false;
+ 
+     const char *key = ev.key;
+@@ -1219,12 +1275,177 @@ bool KeyEventIsPlainPrintable(const EmscriptenKeyboardEvent &ev)
+     return key[i] == '\0' && (static_cast<unsigned char>(key[0]) >= 0x20);
+ }
+ 
+-EM_BOOL KeyCallback(int eventType,
+-                    const EmscriptenKeyboardEvent *emscriptenEvent,
+-                    void *userData)
++// Text fields with a validator want to see each key, to refuse or replace it.
++// If they leave it alone, what the browser would have done with it is done here.
++struct wxWasmTextKeyJob : wxWasmDomJob
++{
++    wxKeyEvent event;
++    std::string key; // as named by the browser
++};
++
++void wxWasmRunTextKeyJob(void *arg)
++{
++    wxWasmTextKeyJob *job = static_cast<wxWasmTextKeyJob *>(arg);
++    wxApp *app = job->app;
++
++    wxWasmSyncFocusedText();
++
++    if (job->key == "Enter")
++    {
++        // Here only to stay behind the keys before it
++        if (wxTextCtrl *text = wxDynamicCast(wxWindow::FindFocus(), wxTextCtrl))
++            text->OnDomEvent(wxDOM_EVENT_ENTER);
++        wxWasmFinishDomJob(job);
++        return;
++    }
++
++    if (tolower(job->key[0]) == 'a' && job->key.length() == 1 && (job->event.ControlDown() || job->event.RawControlDown()) &&
++        !job->event.AltDown())
++    {
++        // Not the shortcut for selecting all lines
++        wxTextCtrl *text = wxDynamicCast(wxWindow::FindFocus(), wxTextCtrl);
++        if (text && !text->HasFlag(wxWANTS_CHARS))
++        {
++            text->SelectAll();
++            wxWasmFinishDomJob(job);
++            return;
++        }
++    }
++
++    wxKeyEvent charHook(wxEVT_CHAR_HOOK, job->event);
++    bool handled = app->HandleKeyEvent(&charHook) && !charHook.IsNextEventAllowed();
++    if (!handled)
++        handled = app->HandleKeyEvent(&job->event);
++    if (!handled && (!job->event.HasModifiers() || job->event.AltDown())) // for characters, see TextKeyNeedsWx
++    {
++        wxKeyEvent charEvent(wxEVT_CHAR, job->event);
++        charEvent.SetControlDown(false);
++        charEvent.SetRawControlDown(false);
++        charEvent.SetAltDown(false);
++        const wxString text = wxString::FromUTF8(job->key);
++        if (text.length() == 1)
++        {
++            charEvent.m_uniChar = text[0];
++            charEvent.m_keyCode = text[0].IsAscii() ? int(text[0].GetValue()) : int(WXK_NONE);
++        }
++        handled = app->HandleKeyEvent(&charEvent);
++    }
++
++    wxTextCtrl *text = wxDynamicCast(wxWindow::FindFocus(), wxTextCtrl);
++    if (!handled && text)
++    {
++        const bool chord = job->event.ControlDown() || job->event.RawControlDown();
++        if (chord && tolower(job->key[0]) == 'c')
++            text->Copy();
++        else if (chord && tolower(job->key[0]) == 'x')
++            text->Cut();
++        else if ((chord && tolower(job->key[0]) == 'v') || job->key == "Insert") // with Shift
++            text->Paste();
++        else
++            EM_ASM({ wxDomDefaultTextKey($0, UTF8ToString($1)); }, text->WasmGetDomId(), job->key.c_str());
++    }
++
++    wxWasmFinishDomJob(job);
++}
++
++// Text which didn't come from keys, for the focused window
++struct wxWasmInsertTextJob : wxWasmDomJob
++{
++    wxString text;
++};
++
++void wxWasmRunInsertTextJob(void *arg)
++{
++    wxWasmInsertTextJob *job = static_cast<wxWasmInsertTextJob *>(arg);
++
++    // wxStyledTextCtrl ignores characters after a key which it has used, until
++    // there is another one
++    wxKeyEvent noKey(wxEVT_KEY_DOWN);
++    noKey.m_keyCode = WXK_NONE;
++    job->app->HandleKeyEvent(&noKey);
++
++    for (wxString::const_iterator it = job->text.begin(); it != job->text.end(); ++it)
++    {
++        const wxUniChar character = *it;
++        if (character < 32)
++            continue;
++        wxKeyEvent event(wxEVT_CHAR);
++        event.m_uniChar = character;
++        event.m_keyCode = character.IsAscii() ? int(character.GetValue()) : int(WXK_NONE);
++        job->app->HandleKeyEvent(&event);
++    }
++    wxWasmFinishDomJob(job);
++}
++
++// Whether a key goes to such a field, and is one which changes its text or caret
++bool TextKeyNeedsWx(const EmscriptenKeyboardEvent& event)
++{
++    // Not FindFocus(), which may still have to hear of a click before this key
++    const int domId = EM_ASM_INT({ return wxDomFocusedId(); });
++    if (!wx_dom_validates(domId))
++        return false;
++    if (wxWasmFindWindowByDomId(domId)->HasFlag(wxWANTS_CHARS)) // all of them, e.g. to choose a shortcut
++    {
++        for (const char *modifier : { "Control", "Shift", "Alt", "AltGraph", "Meta" })
++            if (strcmp(event.key, modifier) == 0)
++                return false;
++        return true;
++    }
++
++    const std::string key = event.key;
++    const bool character = wxString::FromUTF8(key).length() == 1;
++    if (event.altKey) // AltGr, or Option on a Mac
++        return character && (event.ctrlKey || (wxGetOsVersion() & wxOS_MAC));
++    if (event.ctrlKey || event.metaKey)
++        return character && strchr("acvx", tolower(key[0]));
++    if (event.shiftKey && !character)
++        return key == "Insert";
++    if (key == "ArrowUp" || key == "ArrowDown" || key == "PageUp" || key == "PageDown")
++        return true; // for number boxes
++    return character || key == "Enter" || key == "Backspace" || key == "Delete" || key == "ArrowLeft" ||
++           key == "ArrowRight" || key == "Home" || key == "End";
++}
++
++// Check boxes, radio buttons and lists have no use for Enter
++bool EnterIsUnused(const EmscriptenKeyboardEvent& event)
++{
++    return strcmp(event.key, "Enter") == 0 && EM_ASM_INT({
++        const type = document.activeElement && document.activeElement.type;
++        return type === 'checkbox' || type === 'radio' || type === 'select-multiple';
++    });
++}
++
++// Whether a key typed into a control isn't meant for the control
++bool KeyEventIsShortcut(const EmscriptenKeyboardEvent& event)
++{
++    const std::string key = event.key;
++    const bool character = key.length() == 1 || (key[0] & 0x80);
++
++    if (key == "Escape" || key == "Tab")
++        return true;
++    if (key[0] == 'F' && key.length() > 1 && key[1] >= '1' && key[1] <= '9')
++        return true;
++    if (event.ctrlKey && event.altKey) // AltGr
++        return false;
++    if (event.altKey && (wxGetOsVersion() & wxOS_MAC)) // characters, and editing by words
++        return character ? event.metaKey : key != "Backspace" && key != "Delete" && key.compare(0, 5, "Arrow") != 0;
++    if (event.altKey)
++        return true;
++    if (event.ctrlKey || event.metaKey)
++        return character ? !strchr("acvxyz", tolower(key[0])) : key == "Enter";
++    return false;
++}
++
++EM_BOOL HandleKeyCallback(int eventType,
++                          const EmscriptenKeyboardEvent *emscriptenEvent,
++                          void *userData)
+ {
+     //printf("KeyCallback: %d\n", eventType);
+ 
++    // Full screen and the developer tools
++    if (strcmp(emscriptenEvent->key, "F11") == 0 || strcmp(emscriptenEvent->key, "F12") == 0)
++        return EM_FALSE;
++
+     // While a DOM editable (<input>/<textarea>) owns browser
+     // focus, the keystroke belongs to it — no wx dispatch, no
+     // preventDefault, or typing would be swallowed. Escape still goes to
+@@ -1236,23 +1457,32 @@ EM_BOOL KeyCallback(int eventType,
+     if (EM_ASM_INT({
+             if (typeof document === 'undefined') return 0;
+             var ae = document.activeElement;
++            // Only there for input methods; its keys belong to a canvas-drawn window
++            if (ae && ae.dataset.wxCanvasText) return 0;
+             return (ae && (ae.tagName === 'INPUT' ||
+                            ae.tagName === 'TEXTAREA' ||
+                            ae.tagName === 'SELECT' ||
+                            ae.isContentEditable)) ? 1 : 0;
+         }))
+     {
+-        // App-owned chords still reach wx even from inside a text field —
+-        // native menu accelerators fire regardless of focus, and the
+-        // browser default (Cmd/Ctrl+S = save page) is never wanted.
+-        // Editing chords (Cmd+C/V/X/A/Z/…) stay with the input.
+-        const char *key = emscriptenEvent->key;
+-        const bool saveChord =
+-            (emscriptenEvent->ctrlKey || emscriptenEvent->metaKey) &&
+-            !emscriptenEvent->altKey &&
+-            (key[0] == 's' || key[0] == 'S') && key[1] == '\0';
+-
+-        if (strcmp(key, "Escape") != 0 && !saveChord)
++        if (eventType == EMSCRIPTEN_EVENT_KEYDOWN && TextKeyNeedsWx(*emscriptenEvent))
++        {
++            wxWasmTextKeyJob* job = new wxWasmTextKeyJob();
++            job->app = static_cast<wxApp*>(userData);
++            job->key = emscriptenEvent->key;
++            if (EmscriptenKeyboardEventToWXEvent(eventType, *emscriptenEvent, &job->event))
++            {
++                if (wxWasmRunDomJob(&wxWasmRunTextKeyJob, job))
++                    delete job;
++                return EM_TRUE;
++            }
++            delete job;
++        }
++
++        // Shortcuts still reach wx even from inside a text field, as native ones
++        // work regardless of focus, and so does Tab, which follows the order of
++        // the wx windows. What edits text (Cmd+C/V/X/A/Z/…) stays with the input.
++        if (!KeyEventIsShortcut(*emscriptenEvent) && !EnterIsUnused(*emscriptenEvent))
+             return EM_FALSE;
+     }
+ 
+@@ -1329,7 +1559,9 @@ EM_BOOL KeyCallback(int eventType,
+             // characters. Let plain printable keys through (their browser
+             // default outside an editable is nothing); keep suppressing
+             // chords, Tab, function keys etc. as before.
+-            preventDefault = !KeyEventIsPlainPrintable(*emscriptenEvent);
++            // The character itself has been handled with that.
++            preventDefault = eventType == EMSCRIPTEN_EVENT_KEYPRESS ||
++                             !KeyEventIsPlainPrintable(*emscriptenEvent);
+ 
+             // That 'keypress' WILL fire now, whether or not the deferred
+             // CHAR_HOOK/KEY_DOWN turn out to consume the key. Record the
+@@ -1343,6 +1575,27 @@ EM_BOOL KeyCallback(int eventType,
+     return preventDefault;
+ }
+ 
++EM_BOOL KeyCallback(int eventType,
++                    const EmscriptenKeyboardEvent *browserEvent,
++                    void *userData)
++{
++    // Shortcuts are for the same keys if the keyboard is e.g. Russian or Greek
++    EmscriptenKeyboardEvent latin = *browserEvent;
++    const EmscriptenKeyboardEvent *event = &latin;
++    if ((latin.ctrlKey || latin.metaKey) && !latin.altKey && (latin.key[0] & 0x80) && strncmp(latin.code, "Key", 3) == 0)
++    {
++        latin.key[0] = tolower(latin.code[3]);
++        latin.key[1] = '\0';
++    }
++
++    const bool handled = HandleKeyCallback(eventType, event, userData);
++    // The browser has to go on to send the paste event, see wxPastedText in wx-dom.js
++    const bool pasting = eventType == EMSCRIPTEN_EVENT_KEYDOWN &&
++        (strcasecmp(event->key, "v") == 0 || strcmp(event->key, "Insert") == 0) &&
++        EM_ASM_INT({ return !!window.wxPastedText; });
++    return handled && !pasting;
++}
++
+ EM_BOOL MouseCallback(int eventType,
+                       const EmscriptenMouseEvent *emscriptenEvent,
+                       void *userData)
+@@ -1424,6 +1677,16 @@ EM_BOOL WheelCallback(int WXUNUSED(eventType),
+     return true;
+ }
+ 
++// The page was zoomed, or moved to a screen with another scale
++static void wxWasmUpdateScale(wxWindow *win, wxDPIChangedEvent& event)
++{
++    if (win->IsKindOf(wxClassInfo::FindClass(wxT("wxGLCanvas"))))
++        win->HandleWindowEvent(event);
++    wxWindowList children = win->GetChildren();
++    for (wxWindowList::iterator it = children.begin(); it != children.end(); ++it)
++        wxWasmUpdateScale(*it, event);
++}
++
+ EM_BOOL ResizeCallback(int WXUNUSED(eventType),
+                        const EmscriptenUiEvent *WXUNUSED(emscriptenEvent),
+                        void *userData)
+@@ -1436,7 +1699,25 @@ EM_BOOL ResizeCallback(int WXUNUSED(eventType),
+                 EM_ASM_INT({ return window.__wxViewportSize()[1]; }));
+     wxSizeEvent event(size);
+ 
++    const double oldScale = app->GetDisplay()->GetDeviceScaleFactor();
+     app->HandleSizeEvent(event);
++    wxWasmKeepWindowsOnPage();
++
++    const double newScale = app->GetDisplay()->GetDeviceScaleFactor();
++    if (newScale != oldScale)
++    {
++        EM_ASM({ updateDisplayScale(); });
++        wxWindowList windows = wxTopLevelWindows;
++        for (wxWindowList::iterator it = windows.begin(); it != windows.end(); ++it)
++        {
++            if (wxClassInfo::FindClass(wxT("wxGLCanvas")))
++            {
++                wxDPIChangedEvent scaled(wxSize(96, 96) * oldScale, wxSize(96, 96) * newScale);
++                wxWasmUpdateScale(*it, scaled);
++            }
++            (*it)->Refresh();
++        }
++    }
+ 
+     return true;
+ }
+@@ -1456,6 +1737,18 @@ EM_BOOL FocusCallback(int eventType,
+ 
+ }
+ 
++// Queued behind the keys pressed before it
++extern "C" void EMSCRIPTEN_KEEPALIVE wx_insert_text(const char *utf8)
++{
++    if (!wxTheApp)
++        return;
++    wxWasmInsertTextJob *job = new wxWasmInsertTextJob();
++    job->app = wxTheApp;
++    job->text = wxString::FromUTF8(utf8);
++    if (wxWasmRunDomJob(&wxWasmRunInsertTextJob, job))
++        delete job;
++}
++
+ // Escape always belongs to the app. Its browser default is "leave
+ // fullscreen": Firefox on macOS exits even the browser's own fullscreen on an
+ // Escape keydown the page did not preventDefault. KeyCallback prevents every
+diff --git a/src/wasm/bmpbuttn.cpp b/src/wasm/bmpbuttn.cpp
+index 68072e3..8ebccad 100644
+--- a/src/wasm/bmpbuttn.cpp
++++ b/src/wasm/bmpbuttn.cpp
+@@ -65,6 +65,10 @@ bool wxBitmapButton::Create(wxWindow *parent,
+         if (bmp.IsOk())
+             wxDomSetImageDataURL(WasmGetDomId(), wxDomBitmapToDataURL(bmp),
+                                  bmp.GetWidth(), bmp.GetHeight());
++
++        // Only now can the element be measured with its image
++        InvalidateBestSize();
++        SetInitialSize(size);
+     }
+ 
+     return true;
+diff --git a/src/wasm/button.cpp b/src/wasm/button.cpp
+index afdda50..557ad44 100644
+--- a/src/wasm/button.cpp
++++ b/src/wasm/button.cpp
+@@ -52,6 +52,18 @@ bool wxButton::Create(wxWindow *parent, wxWindowID id,
+ 
+     SetLabel(lbl);
+ 
++    // A size chosen for the English label may be too small for a translated
++    // one. As in wxGTK, buttons are always wide enough.
++    if (size.x != wxDefaultCoord && !lbl.empty())
++    {
++        const int needed = GetBestSize().x;
++        if (size.x < needed)
++        {
++            SetSize(needed, GetSize().y);
++            SetMinSize(wxSize(needed, GetMinHeight()));
++        }
++    }
++
+     return true;
+ }
+ 
+diff --git a/src/wasm/checklst.cpp b/src/wasm/checklst.cpp
+index 9cec883..98241f4 100644
+--- a/src/wasm/checklst.cpp
++++ b/src/wasm/checklst.cpp
+@@ -14,6 +14,8 @@
+ #include "wx/tokenzr.h"
+ #include "wx/wasm/private/dom.h"
+ 
++#include <emscripten.h>
++
+ #define INVALID_INDEX_MESSAGE wxT("invalid checklistbox index")
+ 
+ wxCheckListBox::wxCheckListBox()
+@@ -86,8 +88,32 @@ void wxCheckListBox::Check(unsigned int item, bool check)
+         wxDomSetItemSelected(WasmGetDomId(), item, check);
+ }
+ 
++void wxCheckListBox::WasmSyncSelection()
++{
++    // The rows may be new, too
++    for (size_t i = 0; i < m_itemsChecked.size(); ++i)
++        wxDomSetItemSelected(WasmGetDomId(), i, m_itemsChecked[i] != 0);
++
++    EM_ASM({ wxDomSetCheckListSelection($0, $1); }, WasmGetDomId(), m_itemsSelected.Index(1));
++}
++
++wxString wxCheckListBox::WasmGetSelectedIndices() const
++{
++    const int row = EM_ASM_INT({ return wxDomGetCheckListSelection($0); }, WasmGetDomId());
++    return row < 0 ? wxString() : wxString::Format("%d", row);
++}
++
+ void wxCheckListBox::OnDomEvent(wxDomEventKind kind)
+ {
++    if (kind == wxDOM_EVENT_CLICK)
++    {
++        // Also sent for clicks which don't choose another row
++        const long row = EM_ASM_INT({ return wxDomGetCheckListSelection($0); }, WasmGetDomId());
++        if (row >= 0 && static_cast<size_t>(row) < m_itemsSelected.size() && !m_itemsSelected[row])
++            wxListBox::OnDomEvent(wxDOM_EVENT_CHANGE);
++        return;
++    }
++
+     if (kind == wxDOM_EVENT_CHANGE)
+     {
+         // a row checkbox toggled; the JS side remembers which one
+diff --git a/src/wasm/clipbrd.cpp b/src/wasm/clipbrd.cpp
+index 9f61eb1..03734fb 100644
+--- a/src/wasm/clipbrd.cpp
++++ b/src/wasm/clipbrd.cpp
+@@ -75,47 +75,35 @@ EM_JS(void, js_writeTextToClipboardStart, (int token, const char* text), {
+     });
+ });
+ 
++// Write a PNG image to the clipboard; the result is the same as for text.
++EM_JS(void, js_writeImageToClipboardStart, (int token, const void *data, int size), {
++    const finish = (v) => globalThis.__wxScheduler.resolveWait(token, v);
++    const image = new Blob([HEAPU8.slice(data >>> 0, (data + size) >>> 0)], { type: 'image/png' });
++    Promise.resolve().then(() => navigator.clipboard.write([new ClipboardItem({ 'image/png': image })]))
++        .then(() => finish(0), (err) => {
++            console.warn('[wxClipboard] Could not copy the image: ' + err.message);
++            if (Module.notify) Module.notify('The browser does not allow copying images');
++            finish(2);
++        });
++});
++
+ // Read text from clipboard.
+ // Wait result: malloc'd text pointer, or 0 on failure (caller frees).
+ EM_JS(void, js_readTextFromClipboardStart, (int token), {
+-    const finish = (v) => globalThis.__wxScheduler.resolveWait(token, v);
+-
+-    if (typeof navigator === 'undefined' ||
+-        typeof navigator.clipboard === 'undefined') {
+-        console.warn('[wxClipboard] Clipboard API not available');
+-        Promise.resolve().then(() => finish(0));
+-        return;
+-    }
+-
+-    // Add timeout to prevent hanging
+-    const timeoutMs = 2000;
+-    const timeoutPromise = new Promise((_, reject) => {
+-        setTimeout(() => reject(new Error('Clipboard operation timed out')), timeoutMs);
+-    });
+-
+-    Promise.race([
+-        navigator.clipboard.readText(),
+-        timeoutPromise
+-    ]).then((text) => {
+-        // Allocate memory for the string and copy it
+-        const len = lengthBytesUTF8(text) + 1;
+-        const ptr = _malloc(len);
+-        if (ptr === 0) {
+-            console.error('[wxClipboard] Failed to allocate memory for clipboard text');
+-            return finish(0);
+-        }
+-        stringToUTF8(text, ptr, len);
+-        finish(ptr);
+-    }).catch((err) => {
+-        if (err.name === 'NotAllowedError') {
+-            console.warn('[wxClipboard] Clipboard read permission denied: ' + err.message);
+-        } else if (err.message && err.message.includes('timed out')) {
+-            console.warn('[wxClipboard] Clipboard read timed out');
+-        } else {
+-            console.error('[wxClipboard] Clipboard read error: ' + err.message);
+-        }
+-        finish(0);
+-    });
++    const read = async () => {
++        const pasted = await window.wxPastedText;
++        if (typeof pasted === 'string') return pasted;
++        // From a menu. The browser may ask the user first.
++        return Promise.race([
++            navigator.clipboard.readText(),
++            new Promise((_, reject) => setTimeout(() => reject(new Error('Clipboard operation timed out')), 30000))
++        ]);
++    };
++    read().then((text) => stringToNewUTF8(text), (err) => {
++        console.warn('[wxClipboard] Could not read the clipboard: ' + err.message);
++        if (!window.wxClipboardIsOurs && Module.notify) Module.notify('The browser does not allow reading the clipboard. Try Ctrl+V.');
++        return 0;
++    }).then((text) => globalThis.__wxScheduler.resolveWait(token, text));
+ });
+ 
+ // Check if clipboard has text content.
+@@ -309,6 +297,7 @@ bool wxClipboard::AddData(wxDataObject *data)
+         delete data;
+ 
+         // Write to browser clipboard
++        EM_ASM({ window.wxClipboardIsOurs = true; });
+         if (js_isClipboardAPIAvailable())
+         {
+             const wxScopedCharBuffer utf8 = m_textCache.utf8_str();
+@@ -320,13 +309,13 @@ bool wxClipboard::AddData(wxDataObject *data)
+             }
+             else if (result == 2)
+             {
+-                wxLogWarning(wxT("Clipboard access denied - requires user gesture"));
++                wxLogDebug(wxT("Clipboard access denied by the browser"));
+                 // Data is still cached locally
+                 return true;
+             }
+             else
+             {
+-                wxLogWarning(wxT("Failed to write to browser clipboard, using local cache"));
++                wxLogDebug(wxT("Failed to write to browser clipboard, using local cache"));
+                 return true;
+             }
+         }
+@@ -335,7 +324,21 @@ bool wxClipboard::AddData(wxDataObject *data)
+         return true;
+     }
+ 
+-    // For non-text formats, we only support local cache for now
++    if (data->IsSupported(wxDF_BITMAP))
++    {
++        const size_t size = data->GetDataSize(wxDF_BITMAP);
++        wxCharBuffer png(size);
++        const bool converted = size && data->GetDataHere(wxDF_BITMAP, png.data());
++        delete data;
++
++        const int token = converted ? wxWasmBeginWait("clipboard") : 0;
++        if (token <= 0)
++            return false;
++        js_writeImageToClipboardStart(token, png.data(), size);
++        return wxWasmYieldUntil(token) == 0;
++    }
++
++    // For other formats, we only support local cache for now
+     wxLogDebug(wxT("wxClipboard::AddData - non-text format not supported in WASM"));
+     delete data;
+     return false;
+@@ -397,8 +400,9 @@ bool wxClipboard::GetData(wxDataObject& data)
+             }
+         }
+ 
+-        // Fall back to local cache if browser read failed
+-        if (!gotFromBrowser && !m_textCache.IsEmpty())
++        // Fall back to local cache if browser read failed, unless another program
++        // may have copied something newer
++        if (!gotFromBrowser && !m_textCache.IsEmpty() && EM_ASM_INT({ return window.wxClipboardIsOurs; }))
+         {
+             text = m_textCache;
+         }
+diff --git a/src/wasm/combobox.cpp b/src/wasm/combobox.cpp
+index e6f15ea..331c3f1 100644
+--- a/src/wasm/combobox.cpp
++++ b/src/wasm/combobox.cpp
+@@ -78,12 +78,26 @@ bool wxComboBox::Create(wxWindow *parent, wxWindowID id,
+ const char *wxComboBox::WasmDomNodeType() const
+ {
+     // Read-only combos behave like a choice; editable ones are a text
+-    // input with datalist autocomplete.
++    // input on top of a <select>.
+     return HasFlag(wxCB_READONLY) ? "choice" : "combobox";
+ }
+ 
+ void wxComboBox::DoSetValue(const wxString& value, int flags)
+ {
++    if (HasFlag(wxCB_READONLY))
++    {
++        // As in the native ports: the value is always one of the items, found
++        // regardless of case, and setting another one does nothing
++        if (value != wxChoice::GetStringSelection())
++        {
++            const int sel = FindString(value);
++            if (sel != wxNOT_FOUND)
++                wxChoice::SetSelection(sel);
++        }
++        wxTextEntry::DoSetValue(wxChoice::GetStringSelection(), flags);
++        return;
++    }
++
+     wxTextEntry::DoSetValue(value, flags);
+ 
+     // push into the DOM element — unless the new value just came FROM the
+@@ -106,7 +120,7 @@ void wxComboBox::OnDomEvent(wxDomEventKind kind)
+ 
+         case wxDOM_EVENT_CHANGE:
+         {
+-            // Datalist pick or commit-on-blur: sync the choice selection to
++            // An item was chosen from the list: sync the choice selection to
+             // the text and notify.
+             const wxString value = wxDomGetValue(WasmGetDomId());
+             const int sel = FindString(value);
+@@ -126,6 +140,20 @@ void wxComboBox::OnDomEvent(wxDomEventKind kind)
+             return;
+         }
+ 
++        case wxDOM_EVENT_ENTER:
++            if (WasmSendDomCharHook(WXK_RETURN))
++                return;
++            if (HasFlag(wxTE_PROCESS_ENTER))
++            {
++                wxCommandEvent event(wxEVT_TEXT_ENTER, GetId());
++                event.SetEventObject(this);
++                event.SetString(GetValue());
++                if (HandleWindowEvent(event))
++                    return;
++            }
++            wxWasmActivateDefaultButton(this);
++            return;
++
+         default:
+             wxChoice::OnDomEvent(kind);
+             return;
+@@ -153,8 +181,8 @@ void wxComboBox::GetSelection(long *from, long *to) const
+ 
+ void wxComboBox::Clear()
+ {
+-    wxTextEntry::Clear();
+     wxItemContainer::Clear();
++    wxTextEntry::Clear();
+ }
+ 
+ void wxComboBox::Popup()
+diff --git a/src/wasm/dc.cpp b/src/wasm/dc.cpp
+index c577d22..780df03 100644
+--- a/src/wasm/dc.cpp
++++ b/src/wasm/dc.cpp
+@@ -194,6 +194,20 @@ void wxWasmDCImpl::DoGetTextExtent(const wxString& string,
+     font->GetTextExtent(string, x, y, descent, externalLeading);
+ }
+ 
++// The generic version adds up the rounded widths of single characters
++bool wxWasmDCImpl::DoGetPartialTextExtents(const wxString& text, wxArrayInt& widths) const
++{
++    widths.Empty();
++    if (text.empty())
++        return true;
++
++    widths.Add(0, text.length());
++    EM_ASM({
++        measurePartialTexts(UTF8ToString($0), UTF8ToString($1), $2, $3);
++    }, (const char *)text.utf8_str(), (const char *)m_font.GetNativeFontInfoDesc().utf8_str(), &widths[0], text.length());
++    return true;
++}
++
+ bool wxWasmDCImpl::CanDrawBitmap() const
+ {
+     return true;
+diff --git a/src/wasm/dialog.cpp b/src/wasm/dialog.cpp
+index b90bc0d..a8b7e1a 100644
+--- a/src/wasm/dialog.cpp
++++ b/src/wasm/dialog.cpp
+@@ -41,8 +41,11 @@
+ #include "wx/modalhook.h"
+ #include "wx/wasm/private/dispatch.h"
+ #include "wx/wasm/private/mailbox.h"
++#include "wx/wasm/private/modal.h"
+ #include "wx/wasm/private/yieldwait.h"
+ 
++extern void wxWasmFitToPage(wxTopLevelWindow* win); // toplevel.cpp
++
+ #if wxUSE_FILEDLG
+     #include "wx/arrstr.h"
+     #include "wx/button.h"
+@@ -57,7 +60,108 @@
+ #endif
+ 
+ #include <emscripten.h>
++#include <algorithm>
+ #include <cstdio>
++#include <vector>
++
++// ----------------------------------------------------------------------------
++// Keeping input away from windows behind a modal dialog
++// ----------------------------------------------------------------------------
++
++namespace
++{
++
++struct ModalEntry
++{
++    wxDialog *dialog;
++    std::vector<int> blocked; // GetCSSId() of the windows it blocks
++};
++
++std::vector<ModalEntry> gs_modals;
++int gs_inputBlocked = 0;
++
++bool IsBlocked(int id)
++{
++    if ( gs_inputBlocked )
++        return true;
++
++    for ( size_t i = gs_modals.size(); i-- > 0; )
++    {
++        const ModalEntry& modal = gs_modals[i];
++        if ( modal.dialog->GetCSSId() == id )
++            return false;
++        if ( std::find(modal.blocked.begin(), modal.blocked.end(), id) != modal.blocked.end() )
++            return true;
++    }
++    return false;
++}
++
++// Tells the page, where controls are elements which get input by themselves
++void UpdateBlockedWindows()
++{
++    for ( wxWindowList::const_iterator it = wxTopLevelWindows.begin(); it != wxTopLevelWindows.end(); ++it )
++    {
++        if ( wxTopLevelWindow *tlw = wxDynamicCast(*it, wxTopLevelWindow) )
++            EM_ASM({ setWindowBlocked($0, !!$1); }, tlw->GetCSSId(), IsBlocked(tlw->GetCSSId()));
++    }
++}
++
++void BeginBlocking(wxDialog *dialog)
++{
++    ModalEntry modal;
++    modal.dialog = dialog;
++    for ( wxWindowList::const_iterator it = wxTopLevelWindows.begin(); it != wxTopLevelWindows.end(); ++it )
++    {
++        wxTopLevelWindow *tlw = wxDynamicCast(*it, wxTopLevelWindow);
++        if ( tlw && tlw != dialog && !dialog->IsDescendant(tlw) )
++            modal.blocked.push_back(tlw->GetCSSId());
++    }
++    gs_modals.push_back(modal);
++    UpdateBlockedWindows();
++}
++
++void EndBlocking(wxDialog *dialog)
++{
++    for ( size_t i = gs_modals.size(); i-- > 0; )
++    {
++        if ( gs_modals[i].dialog == dialog )
++        {
++            gs_modals.erase(gs_modals.begin() + i);
++            UpdateBlockedWindows();
++            return;
++        }
++    }
++}
++
++} // anonymous namespace
++
++bool wxWasmIsBlockedByModal(const wxWindow *window)
++{
++    if ( gs_modals.empty() && !gs_inputBlocked )
++        return false;
++
++    // A popup belongs to the window it was opened from
++    for ( ; window; window = window->GetParent() )
++    {
++        if ( const wxTopLevelWindow *tlw = wxDynamicCast(window, wxTopLevelWindow) )
++            return IsBlocked(tlw->GetCSSId());
++    }
++    return false;
++}
++
++void wxWasmBlockInput(bool block)
++{
++    gs_inputBlocked += block ? 1 : -1;
++    UpdateBlockedWindows();
++}
++
++wxDialog *wxWasmGetModal()
++{
++    return gs_modals.empty() ? NULL : gs_modals.back().dialog;
++}
++
++// The control which had the focus or was given it before showing the window, if any
++wxWindow *wxWasmGetFocusChoice(wxWindowWasm *tlw); // window.cpp
+ 
+ //-----------------------------------------------------------------------------
+ // wxDialog
+@@ -81,6 +185,8 @@ void wxDialog::Init()
+ 
+ wxDialog::~wxDialog()
+ {
++    EndBlocking(this);
++
+     // if the dialog is modal, this will end its event loop
+     Show(false);
+ 
+@@ -190,14 +296,41 @@ bool wxDialog::Show(bool show)
+     // centre (on the display, matching the old visual behavior) any dialog
+     // still at the default spot when first shown. A dialog whose position was
+     // restored or set explicitly is not at (0, 0) and is left alone.
++    if ( show && !IsShown() )
++    {
++        wxWasmFitToPage(this);
++    }
+     if ( show && !IsShown() && GetPosition() == wxPoint(0, 0) )
+         Centre();
+ 
+     bool ret = wxDialogBase::Show(show);
+ 
+     if ( show )
++    {
+         InitDialog();
+ 
++        // Give the focus to the control chosen before, or else the first one.
++        // A button is only meant for dialogs with nothing but buttons.
++        wxWindow *focused = FindFocus();
++        if ( ret && !( focused && wxGetTopLevelParent(focused) == this ) )
++        {
++            wxWindow *choice = wxWasmGetFocusChoice(this);
++            if ( !wxDynamicCast(choice, wxButton) )
++            {
++                if ( choice )
++                    choice->SetFocus();
++                else
++                    NavigateIn(wxNavigationKeyEvent::IsForward);
++            }
++            else
++            {
++                SetFocus(); // to the first control
++                if ( !FindFocus() || wxDynamicCast(FindFocus(), wxButton) )
++                    choice->SetFocus();
++            }
++        }
++    }
++
+     return ret;
+ }
+ 
+@@ -427,6 +560,7 @@ int wxDialog::ShowModal()
+ #endif
+ 
+     m_isShowingModal = true;
++    BeginBlocking(this);
+     Show(true);
+ 
+     // Suspend the C++ stack until EndModal() resolves it.
+@@ -463,6 +597,7 @@ void wxDialog::EndModal(int retCode)
+     }
+ 
+     m_isShowingModal = false;
++    EndBlocking(this); // before hiding it, which moves the focus back
+ 
+     // Resolve the innermost registered modal wait (wx LIFO semantics). A
+     // resolve racing ahead of ShowModal's park pre-resolves the promise.
+@@ -477,3 +612,128 @@ void wxDialog::EndModal(int retCode)
+         callback(retCode);
+     }
+ }
++
++// ----------------------------------------------------------------------------
++// Browser file pickers (wx/wasm/private/filepicker.h)
++// ----------------------------------------------------------------------------
++
++#include "wx/textdlg.h"
++#include "wx/wasm/private/filepicker.h"
++
++EM_JS(int, wxWasmHasPickerJs, (int forSaving), {
++    return Module.filePicker && (!forSaving || Module.filePicker.hasSave) ? 1 : 0;
++});
++
++// Starts the picker; the chosen paths are fetched with wxWasmPickedPathsJs once
++// the wait is over.
++EM_JS(void, wxWasmPickJs, (int token, const char *kind, const char *name, const char *filters, int multiple), {
++    // filters is a wx wildcard: description|*.a;*.b|description|*.c
++    const parts = UTF8ToString(filters).split('|');
++    const types = [];
++    let any = false;
++    for (let i = 0; i + 1 < parts.length; i += 2) {
++        const patterns = parts[i + 1].split(';').map((p) => p.trim());
++        if (patterns.some((p) => p === '*' || p === '*.*')) { any = true; continue; }
++        const extensions = patterns.filter((p) => p.startsWith('*.')).map((p) => p.slice(1).toLowerCase());
++        if (extensions.length) types.push({ description: parts[i].split(' (')[0], extensions: extensions });
++    }
++    const accept = any ? [] : [...new Set(types.flatMap((t) => t.extensions))];
++    let result;
++    try {
++        const picker = Module.filePicker;
++        const what = UTF8ToString(kind);
++        result = what === 'open' ? picker.open({ accept: accept, multiple: !!multiple })
++               : what === 'save' ? picker.save({ name: UTF8ToString(name), types: types })
++               : picker.directory();
++    } catch (e) {
++        result = Promise.reject(e);
++    }
++    Promise.resolve(result).catch((e) => {
++        console.error('[wx] file picker failed: ' + e);
++        return [];
++    }).then((paths) => {
++        Module.pickedPaths = paths || [];
++        globalThis.__wxScheduler.resolveWait(token, Module.pickedPaths.length);
++    });
++});
++
++EM_JS(char *, wxWasmPickedPathsJs, (), {
++    return stringToNewUTF8(Module.pickedPaths.join('|'));
++});
++
++static wxArrayString wxWasmPick(const char *kind, const wxString& name, const wxString& filters, bool multiple)
++{
++    const int token = wxWasmBeginWait("file");
++    if ( token <= 0 )
++        return wxArrayString();
++
++    wxWasmPickJs(token, kind, name.utf8_str(), filters.utf8_str(), multiple);
++
++    // Like in ShowModal(), the rest of the UI keeps running meanwhile
++    wxWasmBlockInput(true);
++    const int savedDispatchDepth = wxWasmDispatchDepth;
++    wxWasmDispatchDepth = 0;
++    const int count = wxWasmYieldUntil(token);
++    wxWasmDispatchRestore(savedDispatchDepth, "FilePicker");
++    wxWasmBlockInput(false);
++
++    if ( count <= 0 )
++        return wxArrayString();
++    char *paths = wxWasmPickedPathsJs();
++    const wxArrayString result = wxSplit(wxString::FromUTF8(paths), '|', '\0');
++    free(paths);
++    return result;
++}
++
++bool wxWasmHasFilePicker()
++{
++    return wxWasmHasPickerJs(0) != 0;
++}
++
++wxArrayString wxWasmPickFiles(const wxString& wildcard, bool multiple)
++{
++    return wxWasmPick("open", wxString(), wildcard, multiple);
++}
++
++wxArrayString wxWasmPickSaveFile(wxWindow *parent, const wxString& title, const wxString& name, const wxString& wildcard)
++{
++    wxString filename = name;
++
++    if ( !wxWasmHasPickerJs(1) )
++    {
++        // The browser can only download, so all there is to choose is a name.
++        // Offer the known types, as the name's extension selects the format.
++        wxArrayString extensions;
++        const wxArrayString parts = wxSplit(wildcard, '|');
++        for ( size_t i = 1; i < parts.size(); i += 2 )
++        {
++            for ( const wxString& pattern : wxSplit(parts[i], ';') )
++            {
++                if ( pattern.StartsWith("*.") && pattern != "*.*" && extensions.Index(pattern.Mid(1)) == wxNOT_FOUND )
++                    extensions.push_back(pattern.Mid(1));
++            }
++        }
++
++        wxString message = _("File name:");
++        if ( extensions.size() > 1 )
++            message = wxString::Format(_("File name (the extension selects the format: %s):"), wxJoin(extensions, ' '));
++
++        wxTextEntryDialog dialog(wxGetTopLevelParent(parent->GetParent()), message, title, filename);
++        if ( dialog.ShowModal() != wxID_OK )
++            return wxArrayString();
++        filename = dialog.GetValue().Trim().Trim(false);
++        filename.Replace("/", "_");
++        if ( filename.empty() )
++            return wxArrayString();
++        if ( filename.Find('.') == wxNOT_FOUND && !extensions.empty() )
++            filename += extensions[0];
++    }
++
++    return wxWasmPick("save", filename, wildcard, false);
++}
++
++wxString wxWasmPickDirectory()
++{
++    const wxArrayString paths = wxWasmPick("directory", wxString(), wxString(), false);
++    return paths.empty() ? wxString() : paths[0];
++}
+diff --git a/src/wasm/display.cpp b/src/wasm/display.cpp
+index c0ff83e..a2a784f 100644
+--- a/src/wasm/display.cpp
++++ b/src/wasm/display.cpp
+@@ -26,24 +26,12 @@ double GetDevicePixelRatio()
+ 
+ int GetScreenWidth()
+ {
+-    return EM_ASM_INT({
+-        // Query DOM dynamically with fallback if mainWindow not ready
+-        if (typeof mainWindow !== 'undefined' && mainWindow) {
+-            return mainWindow.offsetWidth;
+-        }
+-        return 1280;  // Reasonable default fallback
+-    });
++    return EM_ASM_INT({ return window.__wxViewportSize()[0]; });
+ }
+ 
+ int GetScreenHeight()
+ {
+-    return EM_ASM_INT({
+-        // Query DOM dynamically with fallback if mainWindow not ready
+-        if (typeof mainWindow !== 'undefined' && mainWindow) {
+-            return mainWindow.offsetHeight;
+-        }
+-        return 720;  // Reasonable default fallback
+-    });
++    return EM_ASM_INT({ return window.__wxViewportSize()[1]; });
+ }
+ 
+ // ===========================================================================
+diff --git a/src/wasm/domevents.cpp b/src/wasm/domevents.cpp
+index c7e96b3..6256628 100644
+--- a/src/wasm/domevents.cpp
++++ b/src/wasm/domevents.cpp
+@@ -9,6 +9,10 @@
+ #include "wx/wxprec.h"
+ 
+ #include "wx/window.h"
++#include "wx/toplevel.h"
++#include "wx/textctrl.h"
++#include "wx/valtext.h"
++#include "wx/button.h"
+ #include "wx/app.h"
+ #include "wx/hashmap.h"
+ #include "wx/base64.h"
+@@ -18,6 +22,7 @@
+ #include "wx/mstream.h"
+ #include "wx/wasm/private/dispatch.h"
+ #include "wx/wasm/private/dom.h"
++#include "wx/wasm/private/modal.h"
+ #include "wx/wasm/private/mouse.h"
+ 
+ #include <emscripten.h>
+@@ -78,14 +83,89 @@ wxString wxDomBitmapToDataURL(const wxBitmap& bitmap)
+            wxBase64Encode(buf.GetData(), buf.GetDataLen());
+ }
+ 
++// Presses the button Enter stands for: the focused one, or the dialog's default
++bool wxWasmActivateDefaultButton(wxWindow *window)
++{
++    wxButton *button = wxDynamicCast(window, wxButton);
++    if (!button)
++    {
++        wxTopLevelWindow *tlw = wxDynamicCast(wxGetTopLevelParent(window), wxTopLevelWindow);
++        button = tlw ? wxDynamicCast(tlw->GetDefaultItem(), wxButton) : NULL;
++    }
++    if (!button || !button->IsEnabled() || !button->IsShownOnScreen())
++        return false;
++
++    wxCommandEvent event(wxEVT_BUTTON, button->GetId());
++    event.SetEventObject(button);
++    button->Command(event);
++    return true;
++}
++
++wxWindowWasm *wxWasmFindWindowByDomId(int domId)
++{
++    wxDomWindowMap::iterator it = gs_domWindows.find(domId);
++    return it == gs_domWindows.end() ? NULL : it->second;
++}
++
++// Typing changes the element right away, but wx may hear of it only after the next
++// key or click, which has to find the new text
++void wxWasmSyncFocusedText()
++{
++    wxTextCtrl *text = wxDynamicCast(wxWindow::FindFocus(), wxTextCtrl);
++    if ( text && text->IsSingleLine() && text->WasmGetDomId() &&
++         wxDomGetValue(text->WasmGetDomId()) != text->GetValue() )
++        text->OnDomEvent(wxDOM_EVENT_INPUT);
++}
++
++extern "C" bool wxWasmQueueBehindJobs(void (*fn)(void *), void *arg); // evtloop.cpp
++
+ extern "C"
+ {
+ 
++// 0, or 1 if this is a control with a validator, whose keys go to wx first (see
++// TextKeyNeedsWx in app.cpp), or 2 if that also only allows some characters
++int EMSCRIPTEN_KEEPALIVE wx_dom_validates(int domId)
++{
++    wxDomWindowMap::iterator it = gs_domWindows.find(domId);
++    if ( it == gs_domWindows.end() || !it->second )
++        return 0;
++    wxTextCtrl *text = wxDynamicCast(it->second, wxTextCtrl);
++    if ( text && text->HasFlag(wxWANTS_CHARS) )
++        return 1;
++    if ( !text || !text->GetValidator() || text->IsMultiLine() || !text->IsEditable() )
++        return 0;
++    return wxDynamicCast(text->GetValidator(), wxTextValidator) ? 2 : 1;
++}
++
+ // Called from wx-dom.js event listeners as an awaited call on a promising
+ // export: each call is a fresh WASM entry that may itself suspend, so this
+ // works even while a modal dialog keeps another chain suspended.
++static void wxWasmDeliverDomEvent(int domId, int kind);
++
+ void EMSCRIPTEN_KEEPALIVE wx_dom_event(int domId, int kind)
+ {
++    // The page goes on to show the menu, with what this has refreshed
++    if ( kind == wxDOM_EVENT_MENU_OPEN )
++        return wxWasmDeliverDomEvent(domId, kind);
++
++    struct Event { int domId; int kind; };
++    Event *event = new Event{domId, kind};
++    if ( wxWasmQueueBehindJobs([](void *arg) {
++            const Event waited = *static_cast<Event *>(arg);
++            delete static_cast<Event *>(arg);
++            wxWasmDeliverDomEvent(waited.domId, waited.kind);
++        }, event) )
++        return;
++
++    delete event;
++    wxWasmDeliverDomEvent(domId, kind);
++}
++
++static void wxWasmDeliverDomEvent(int domId, int kind)
++{
++    if ( kind == wxDOM_EVENT_FOCUSIN_USER )
++        EM_ASM({ wxDomUserFocusArrived(); });
++
+     wxDomWindowMap::iterator it = gs_domWindows.find(domId);
+     if ( it == gs_domWindows.end() || !it->second )
+         return;
+@@ -94,6 +174,17 @@ void EMSCRIPTEN_KEEPALIVE wx_dom_event(int domId, int kind)
+     if ( !window->IsEnabled() )
+         return;
+ 
++    if ( kind != wxDOM_EVENT_INPUT )
++        wxWasmSyncFocusedText();
++
++    // Focus moving into a new dialog still has to reach the control it leaves,
++    // together with what was typed there
++    const bool leaving = kind == wxDOM_EVENT_INPUT || kind == wxDOM_EVENT_CHANGE ||
++                         kind == wxDOM_EVENT_FOCUSIN || kind == wxDOM_EVENT_FOCUSIN_USER ||
++                         kind == wxDOM_EVENT_FOCUSOUT;
++    if ( !leaving && wxWasmIsBlockedByModal(window) )
++        return;
++
+     if ( wxWasmDispatchParked() )
+     {
+         // Another dispatch chain is suspended mid-handler; defer this DOM
+diff --git a/src/wasm/evtloop.cpp b/src/wasm/evtloop.cpp
+index 36cb513..752c6bb 100644
+--- a/src/wasm/evtloop.cpp
++++ b/src/wasm/evtloop.cpp
+@@ -513,6 +513,16 @@ extern "C" void EMSCRIPTEN_KEEPALIVE wxWasmJobTick()
+     job.fn(job.arg);
+ }
+ 
++// Whatever the user does while keys or clicks are waiting comes after them.
++// Returns false if there are none.
++extern "C" bool wxWasmQueueBehindJobs(void (*fn)(void *), void *arg)
++{
++    if (wxWasmJspiJobs().empty())
++        return false;
++    wxWasmJspiJobs().push_back({fn, arg});
++    return true;
++}
++
+ extern "C" void wxWasmRunOnDispatchContext(void (*fn)(void *), void *arg)
+ {
+     if (!fn)
+diff --git a/src/wasm/fontenum.cpp b/src/wasm/fontenum.cpp
+index 490bd0e..ab0fc00 100644
+--- a/src/wasm/fontenum.cpp
++++ b/src/wasm/fontenum.cpp
+@@ -105,9 +105,26 @@ EM_JS(void, js_enumerateFontsStart, (int token, char** fontNames, int maxFonts,
+ // wxFontEnumerator
+ //-----------------------------------------------------------------------------
+ 
++// An application which brings its own fonts can define this to have them listed
++// instead of the system's. Returns a malloc()ed, newline separated list.
++extern "C" __attribute__((weak)) char *wxWasmListFonts(void);
++
+ bool wxFontEnumerator::EnumerateFacenames(wxFontEncoding WXUNUSED(encoding),
+         bool fixedWidthOnly)
+ {
++    if ( &wxWasmListFonts )
++    {
++        char *list = wxWasmListFonts();
++        const wxArrayString names = wxSplit(wxString::FromUTF8(list), '\n', '\0');
++        free(list);
++        for ( const wxString& name : names )
++        {
++            if ( !name.empty() && !OnFacename(name) )
++                break;
++        }
++        return true;
++    }
++
+     // Check if Local Font Access API is available
+     if (!js_isFontAccessAPIAvailable())
+     {
+diff --git a/src/wasm/frame.cpp b/src/wasm/frame.cpp
+index 1c86ee3..6f42979 100644
+--- a/src/wasm/frame.cpp
++++ b/src/wasm/frame.cpp
+@@ -50,6 +50,17 @@ bool wxFrame::Create(wxWindow *parent,
+     return wxTopLevelWindow::Create(parent, id, title, pos, size, style, name);
+ }
+ 
++void wxFrame::RemoveChild(wxWindowBase *child)
++{
++#if wxUSE_MENUS
++    // DestroyChildren() deletes the menu bar as well, which is a child here
++    if ( child == m_frameMenuBar )
++        m_frameMenuBar = NULL;
++#endif // wxUSE_MENUS
++
++    wxFrameBase::RemoveChild(child);
++}
++
+ void wxFrame::OnSize(wxSizeEvent& event)
+ {
+ #if wxUSE_MENUS
+@@ -74,6 +85,7 @@ void wxFrame::OnSize(wxSizeEvent& event)
+     {
+         m_domClientOrigin = origin;
+         UpdateDomGeometry();
++        Refresh();
+     }
+ 
+     event.Skip();
+@@ -189,15 +201,7 @@ wxPoint wxFrame::GetClientAreaOrigin() const
+     }
+ #endif // wxUSE_MENUS
+ 
+-#if wxUSE_TOOLBAR
+-    if ( m_frameToolBar && m_frameToolBar->IsShown() )
+-    {
+-        if ( m_frameToolBar->GetWindowStyleFlag() & wxTB_VERTICAL )
+-            pt.x += m_frameToolBar->GetSize().x;
+-        else
+-            pt.y += m_frameToolBar->GetSize().y;
+-    }
+-#endif // wxUSE_TOOLBAR
++    // The toolbar is already accounted for by wxFrameBase
+ 
+     return pt;
+ }
+diff --git a/src/wasm/glcanvas.cpp b/src/wasm/glcanvas.cpp
+index a7b4d07..a74e0cf 100644
+--- a/src/wasm/glcanvas.cpp
++++ b/src/wasm/glcanvas.cpp
+@@ -16,6 +16,7 @@
+ #if wxUSE_GLCANVAS
+ 
+ #include "wx/glcanvas.h"
++#include "wx/nonownedwnd.h"
+ 
+ #ifndef WX_PRECOMP
+     #include "wx/log.h"
+@@ -394,8 +395,8 @@ bool wxGLCanvas::Create(wxWindow *parent,
+     // Create a dedicated GL canvas element in JavaScript
+     // This canvas is separate from the 2D UI canvas to avoid context conflicts
+     m_cssId = EM_ASM_INT({
+-        return createGLCanvas(true);
+-    });
++        return createGLCanvas($0);
++    }, GetTopLevelWindow()->GetCSSId());
+ 
+     // Position the GL canvas element to match this window's screen position
+     wxPoint screenPos = GetScreenPosition();
+@@ -456,7 +457,12 @@ void wxGLCanvas::DoSetSize(int x, int y, int width, int height, int sizeFlags)
+ {
+     wxWindow::DoSetSize(x, y, width, height, sizeFlags);
+ 
+-    // Update the GL canvas element position to match the window
++    WasmUpdateElementRect();
++}
++
++// Positions the GL canvas element to match the window
++void wxGLCanvas::WasmUpdateElementRect()
++{
+     if ( m_cssId != wxID_NONE )
+     {
+         wxPoint screenPos = GetScreenPosition();
+@@ -534,7 +540,7 @@ void wxGLCanvas::ConvertWXAttrsToWebGL(const wxGLAttributes& dispAttrs,
+     attrs.preserveDrawingBuffer = true;
+     attrs.powerPreference = EM_WEBGL_POWER_PREFERENCE_DEFAULT;
+     attrs.failIfMajorPerformanceCaveat = false;
+-    attrs.majorVersion = 2;  // WebGL 2.0 by default
++    attrs.majorVersion = 1;  // Firefox has no WebGL 2 without a graphics card
+     attrs.minorVersion = 0;
+     attrs.enableExtensionsByDefault = true;
+ 
+@@ -604,6 +610,13 @@ void wxGLCanvas::ConvertWXAttrsToWebGL(const wxGLAttributes& dispAttrs,
+     }
+ }
+ 
++double wxGLCanvas::GetContentScaleFactor() const
++{
++    // Exact, unlike the one of other windows: these don't draw lines which
++    // would get blurry between pixels, and videos should be shown 1:1
++    return EM_ASM_DOUBLE({ return window.devicePixelRatio; });
++}
++
+ bool wxGLCanvas::SwapBuffers()
+ {
+     // WebGL automatically swaps buffers at the end of each frame
+diff --git a/src/wasm/keyboard.cpp b/src/wasm/keyboard.cpp
+index add7a29..a834d1e 100644
+--- a/src/wasm/keyboard.cpp
++++ b/src/wasm/keyboard.cpp
+@@ -244,6 +244,12 @@ void InitKeyEvent(int emscriptenEventType,
+ 
+     SetKeyboardModifiers(emscriptenEvent, event);
+ 
++    // On a Mac, Option gives other characters, like AltGr elsewhere. As a
++    // shortcut it goes with the key, not with the character.
++    const bool option = (wxGetOsVersion() & wxOS_MAC) != 0 && emscriptenEvent.altKey;
++    if (option && emscriptenEventType == EMSCRIPTEN_EVENT_KEYPRESS)
++        event->SetAltDown(false);
++
+     event->m_rawCode = emscriptenEvent.keyCode;
+     event->m_rawFlags = 0;
+ 
+@@ -261,6 +267,18 @@ void InitKeyEvent(int emscriptenEventType,
+     {
+         event->m_keyCode = charText.at(0);
+     }
++    else if (emscriptenEventType != EMSCRIPTEN_EVENT_KEYPRESS && !option && charText.size() == 1 && isalpha(charText[0]))
++    {
++        // Letters are where the user's layout has them. The names in domKeyCode
++        // are those of a US keyboard, which will do for shortcuts in other scripts.
++        event->m_keyCode = toupper(charText[0]);
++    }
++    else if (emscriptenEventType != EMSCRIPTEN_EVENT_KEYPRESS && !option && charText.size() == 1 && charText[0] > ' ' &&
++             !emscriptenEvent.shiftKey && !(emscriptenEvent.ctrlKey && emscriptenEvent.altKey) &&
++             domKeyCode.compare(0, 6, "Numpad") != 0)
++    {
++        event->m_keyCode = charText[0];
++    }
+     else if (!domKeyCode.empty())
+     {
+         event->m_keyCode = DOMKeyCodeToWXKeyCode(domKeyCode.c_str());
+@@ -280,6 +298,13 @@ void InitKeyEvent(int emscriptenEventType,
+     {
+         event->m_uniChar = WXK_NONE;
+     }
++
++    if (emscriptenEventType == EMSCRIPTEN_EVENT_KEYPRESS && (charText[0] & 0x80))
++    {
++        const wxString character = wxString::FromUTF8(charText);
++        event->m_uniChar = character.empty() ? wxUniChar(WXK_NONE) : character[0];
++        event->m_keyCode = WXK_NONE;
++    }
+ #endif
+ 
+     event->SetTimestamp(0);
+diff --git a/src/wasm/listbox.cpp b/src/wasm/listbox.cpp
+index 753681d..fe66727 100644
+--- a/src/wasm/listbox.cpp
++++ b/src/wasm/listbox.cpp
+@@ -97,6 +97,11 @@ void wxListBox::WasmSyncItems()
+     WasmSyncSelection();
+ }
+ 
++wxString wxListBox::WasmGetSelectedIndices() const
++{
++    return wxDomGetSelectedIndices(WasmGetDomId());
++}
++
+ void wxListBox::WasmSyncSelection()
+ {
+     if (!WasmGetDomId())
+@@ -130,7 +135,7 @@ bool wxListBox::IsSelected(int n) const
+     if (WasmGetDomId())
+     {
+         wxArrayInt selections;
+-        wxParseSelectedIndices(wxDomGetSelectedIndices(WasmGetDomId()),
++        wxParseSelectedIndices(WasmGetSelectedIndices(),
+                                selections);
+         return selections.Index(n) != wxNOT_FOUND;
+     }
+@@ -145,7 +150,7 @@ int wxListBox::GetSelections(wxArrayInt& aSelections) const
+     // See IsSelected(): live state wins when DOM-backed.
+     if (WasmGetDomId())
+     {
+-        wxParseSelectedIndices(wxDomGetSelectedIndices(WasmGetDomId()),
++        wxParseSelectedIndices(WasmGetSelectedIndices(),
+                                aSelections);
+         return aSelections.size();
+     }
+@@ -187,7 +192,7 @@ int wxListBox::GetSelection() const
+     if (WasmGetDomId())
+     {
+         wxArrayInt selections;
+-        wxParseSelectedIndices(wxDomGetSelectedIndices(WasmGetDomId()),
++        wxParseSelectedIndices(WasmGetSelectedIndices(),
+                                selections);
+         return selections.empty() ? wxNOT_FOUND : selections[0];
+     }
+@@ -201,6 +206,14 @@ int wxListBox::GetSelection() const
+     return wxNOT_FOUND;
+ }
+ 
++wxSize wxListBox::DoGetBestSize() const
++{
++    // Room for a few rows even if there are less, as in the other ports
++    wxSize best = wxControl::DoGetBestSize();
++    best.IncTo(wxSize(100, 5 * (GetCharHeight() + 4)));
++    return best;
++}
++
+ void wxListBox::DoSetFirstItem(int WXUNUSED(n))
+ {
+     // TODO(dom-phase-2): scroll the DOM element so that the item is the
+@@ -308,7 +321,7 @@ void wxListBox::OnDomEvent(wxDomEventKind kind)
+         // with the first selected index, like any port does for user
+         // selection.
+         wxArrayInt selections;
+-        wxParseSelectedIndices(wxDomGetSelectedIndices(WasmGetDomId()),
++        wxParseSelectedIndices(WasmGetSelectedIndices(),
+                                selections);
+ 
+         for (size_t i = 0; i < m_itemsSelected.size(); ++i)
+diff --git a/src/wasm/menu.cpp b/src/wasm/menu.cpp
+index 1df0e70..45b4f99 100644
+--- a/src/wasm/menu.cpp
++++ b/src/wasm/menu.cpp
+@@ -17,6 +17,8 @@
+ 
+ #include "wx/wasm/private/dom.h"
+ 
++#include <emscripten.h>
++
+ #if wxUSE_MENUBAR
+ 
+ // Refresh the DOM menubar (if any) that `menu` ultimately hangs off: a
+@@ -123,6 +125,8 @@ wxString wxMenu::WasmItemsToJson() const
+         json += wxT("\"label\":\"");
+         // no mnemonics/accelerators in the browser menus (yet)
+         json += wxDomJsonEscape(item->GetItemLabelText());
++        json += wxT("\",\"accel\":\"");
++        json += wxDomJsonEscape(item->GetItemLabel().AfterFirst('\t'));
+         json += wxString::Format(
+             wxT("\",\"checked\":%s,\"enabled\":%s"),
+             item->IsCheckable() && item->IsChecked() ? "true" : "false",
+@@ -278,8 +282,9 @@ void wxMenuBar::WasmRebuildMenus()
+         if (pos > 0)
+             json += wxT(",");
+ 
+-        json += wxString::Format(wxT("{\"title\":\"%s\",\"items\":"),
+-                                 wxDomJsonEscape(GetMenuLabelText(pos)));
++        json += wxString::Format(wxT("{\"title\":\"%s\",\"mnemonic\":\"%s\",\"items\":"),
++                                 wxDomJsonEscape(GetMenuLabelText(pos)),
++                                 wxDomJsonEscape(GetMenuLabel(pos).AfterFirst('&').Left(1).Lower()));
+         json += GetMenu(pos)->WasmItemsToJson();
+         json += wxT("}");
+     }
+@@ -389,8 +394,35 @@ bool wxMenuBar::WasmTranslateAccel(const wxKeyEvent& WXUNUSED(event))
+ 
+ #endif // wxUSE_ACCEL/!wxUSE_ACCEL
+ 
++static void WasmSendMenuOpen(wxMenu *menu)
++{
++    wxMenuEvent event(wxEVT_MENU_OPEN, 0, menu);
++    wxMenu::ProcessMenuEvent(menu, event, menu->GetWindow());
++
++    for ( wxMenuItemList::compatibility_iterator node = menu->GetMenuItems().GetFirst();
++          node;
++          node = node->GetNext() )
++    {
++        if ( wxMenu *sub = node->GetData()->GetSubMenu() )
++            WasmSendMenuOpen(sub);
++    }
++}
++
+ void wxMenuBar::OnDomEvent(wxDomEventKind kind)
+ {
++    if (kind == wxDOM_EVENT_MENU_OPEN)
++    {
++        // The items get their current state only now
++        const size_t pos = wxDomGetIntValue(WasmGetDomId());
++        if (pos < GetMenuCount())
++        {
++            WasmSendMenuOpen(GetMenu(pos));
++            WasmRebuildMenus();
++        }
++        EM_ASM({ wxDomMenuShow($0); }, WasmGetDomId());
++        return;
++    }
++
+     if (kind == wxDOM_EVENT_MENU)
+     {
+         // Dispatch the activated item like the univ port does: toggle
+@@ -402,7 +434,9 @@ void wxMenuBar::OnDomEvent(wxDomEventKind kind)
+         if (item)
+         {
+             const bool checkable = item->IsCheckable();
+-            if (checkable)
++            if (item->IsRadio())
++                item->Check();
++            else if (checkable)
+                 item->Toggle();
+ 
+             if (menu)
+diff --git a/src/wasm/menuitem.cpp b/src/wasm/menuitem.cpp
+index 1f9a877..0ac1cd4 100644
+--- a/src/wasm/menuitem.cpp
++++ b/src/wasm/menuitem.cpp
+@@ -40,4 +40,24 @@ wxMenuItem::wxMenuItem(wxMenu *parentMenu, int id, const wxString& text,
+     // to a menu.
+ }
+ 
++void wxMenuItem::Check(bool check)
++{
++    wxMenuItemBase::Check(check);
++
++    if ( !check || !IsRadio() || !GetMenu() )
++        return;
++
++    // Uncheck the others of the group, the radio items next to this one
++    wxMenuItemList& items = GetMenu()->GetMenuItems();
++    const wxMenuItemList::compatibility_iterator self = items.Find(this);
++    if ( !self )
++        return;
++    for ( wxMenuItemList::compatibility_iterator node = self->GetPrevious();
++          node && node->GetData()->IsRadio(); node = node->GetPrevious() )
++        node->GetData()->Check(false);
++    for ( wxMenuItemList::compatibility_iterator node = self->GetNext();
++          node && node->GetData()->IsRadio(); node = node->GetNext() )
++        node->GetData()->Check(false);
++}
++
+ #endif // wxUSE_MENUS
+diff --git a/src/wasm/mouse.cpp b/src/wasm/mouse.cpp
+index 70e0f08..b3f2e03 100644
+--- a/src/wasm/mouse.cpp
++++ b/src/wasm/mouse.cpp
+@@ -10,6 +10,7 @@
+ 
+ #include "wx/event.h"
+ #include "wx/log.h"
++#include <emscripten.h>
+ #include <emscripten/html5.h>
+ 
+ #include <cstdlib>
+@@ -208,10 +209,11 @@ bool EmscriptenWheelEventToWXEvent(const EmscriptenWheelEvent &emscriptenEvent,
+                                    wxOrientation orientation,
+                                    wxMouseEvent *mouseEvent)
+ {
+-    float delta = orientation == wxHORIZONTAL ? delta = emscriptenEvent.deltaX
+-                  : delta = -emscriptenEvent.deltaY;
++    // From the listener in wx-dom.js, which has seen the same event before
++    const int rotation = EM_ASM_INT({ return window.wxWheelRotation[$0]; },
++                                    orientation == wxHORIZONTAL ? 0 : 1);
+ 
+-    if (delta == 0)
++    if (rotation == 0)
+     {
+         return false;
+     }
+@@ -223,11 +225,11 @@ bool EmscriptenWheelEventToWXEvent(const EmscriptenWheelEvent &emscriptenEvent,
+         orientation == wxHORIZONTAL ? wxMOUSE_WHEEL_HORIZONTAL
+         : wxMOUSE_WHEEL_VERTICAL;
+ 
+-    mouseEvent->m_wheelRotation = delta;
+-    mouseEvent->m_wheelDelta = 10;
++    mouseEvent->m_wheelRotation = rotation;
++    mouseEvent->m_wheelDelta = 120;
+ 
+-    mouseEvent->m_linesPerAction = 1;
+-    mouseEvent->m_columnsPerAction = 1;
++    mouseEvent->m_linesPerAction = 3;
++    mouseEvent->m_columnsPerAction = 3;
+ 
+     return true;
+ }
+diff --git a/src/wasm/nonownedwnd.cpp b/src/wasm/nonownedwnd.cpp
+index 63110ef..0636aea 100644
+--- a/src/wasm/nonownedwnd.cpp
++++ b/src/wasm/nonownedwnd.cpp
+@@ -105,7 +105,29 @@ void wxNonOwnedWindow::DoSetSize(int x, int y,
+ 
+ bool wxNonOwnedWindow::Show(bool show)
+ {
++    // There is no window manager to give the focus back when a dialog or frame
++    // goes away, and without a focused window key presses have no receiver.
++    // Popups are left out: they have their own rules (wxWindowWasm::Show).
++    const bool managed = !IsMainFrame() && IsTopLevel();
++    if ( managed && show && !IsShown() )
++        m_focusBefore = wxWindow::FindFocus();
++
+     bool ret = wxNonOwnedWindowBase::Show(show);
++
++    if ( managed && !show && ret )
++    {
++        wxWindow *focus = wxWindow::FindFocus();
++        if ( !focus || wxGetTopLevelParent(focus) == this )
++        {
++            wxWindow *next = m_focusBefore;
++            if ( !next || !next->IsShownOnScreen() )
++                next = GetParent() ? wxGetTopLevelParent(GetParent()) : wxTheApp->GetTopWindow();
++            if ( next && next != this && !next->IsBeingDeleted() )
++                next->SetFocus();
++        }
++        m_focusBefore = NULL;
++    }
++
+     if (ret && !IsMainFrame())
+     {
+         EM_ASM({
+diff --git a/src/wasm/radiobox.cpp b/src/wasm/radiobox.cpp
+index e232fcd..c7fa67c 100644
+--- a/src/wasm/radiobox.cpp
++++ b/src/wasm/radiobox.cpp
+@@ -106,7 +106,11 @@ bool wxRadioBox::Create(wxWindow *parent,
+     if (WasmGetDomId())
+     {
+         wxDomSetText(WasmGetDomId(), GetLabelText());  // the <legend>
+-        wxDomSetItems(WasmGetDomId(), m_items);
++        if (style & wxRA_SPECIFY_ROWS)
++            wxDomSetRadioLayout(WasmGetDomId(), 0, GetRowCount());
++        else
++            wxDomSetRadioLayout(WasmGetDomId(), GetColumnCount(), 0);
++        WasmPushItems();
+         if (m_selection != wxNOT_FOUND)
+             wxDomSetIntValue(WasmGetDomId(), m_selection);
+     }
+@@ -118,8 +122,9 @@ bool wxRadioBox::Enable(unsigned int n, bool enable)
+ {
+     wxCHECK_MSG(IsValid(n), false, INVALID_INDEX_MESSAGE);
+ 
+-    // TODO(dom-phase-3): reflect the state on the item's DOM radio row.
+     m_itemsEnabled[n] = enable ? 1 : 0;
++    if (WasmGetDomId())
++        wxDomSetRadioItemState(WasmGetDomId(), n, m_itemsEnabled[n], m_itemsShown[n]);
+ 
+     return true;
+ }
+@@ -128,8 +133,10 @@ bool wxRadioBox::Show(unsigned int n, bool show)
+ {
+     wxCHECK_MSG(IsValid(n), false, INVALID_INDEX_MESSAGE);
+ 
+-    // TODO(dom-phase-3): reflect the state on the item's DOM radio row.
+     m_itemsShown[n] = show ? 1 : 0;
++    if (WasmGetDomId())
++        wxDomSetRadioItemState(WasmGetDomId(), n, m_itemsEnabled[n], m_itemsShown[n]);
++    InvalidateBestSize();
+ 
+     return true;
+ }
+@@ -170,7 +177,7 @@ void wxRadioBox::SetString(unsigned int n, const wxString& s)
+     {
+         // Rebuilding the radio rows wipes the checked state, so re-apply
+         // the cached selection.
+-        wxDomSetItems(WasmGetDomId(), m_items);
++        WasmPushItems();
+         if (m_selection != wxNOT_FOUND)
+             wxDomSetIntValue(WasmGetDomId(), m_selection);
+     }
+@@ -178,6 +185,17 @@ void wxRadioBox::SetString(unsigned int n, const wxString& s)
+     InvalidateBestSize();
+ }
+ 
++void wxRadioBox::WasmPushItems()
++{
++    // The labels without their mnemonic markers
++    wxArrayString labels;
++    for (const wxString& item : m_items)
++        labels.push_back(wxControl::GetLabelText(item));
++    wxDomSetItems(WasmGetDomId(), labels);
++    for (unsigned int i = 0; i < GetCount(); ++i)
++        wxDomSetRadioItemState(WasmGetDomId(), i, m_itemsEnabled[i], m_itemsShown[i]);
++}
++
+ void wxRadioBox::SetSelection(int n)
+ {
+     wxCHECK_RET(IsValid(n), INVALID_INDEX_MESSAGE);
+diff --git a/src/wasm/radiobut.cpp b/src/wasm/radiobut.cpp
+index 9f46c7c..fdacdd0 100644
+--- a/src/wasm/radiobut.cpp
++++ b/src/wasm/radiobut.cpp
+@@ -81,6 +81,10 @@ bool wxRadioButton::Create(wxWindow *parent,
+                           wxString::Format(wxT("wxrb-%zu"), (wxUIntPtr)groupStart));
+     }
+ 
++    // As in the other ports: one button of a group is always checked
++    if (HasFlag(wxRB_GROUP))
++        SetValue(true);
++
+     return true;
+ }
+ 
+diff --git a/src/wasm/settings.cpp b/src/wasm/settings.cpp
+index abeecc2..1fd1c3e 100644
+--- a/src/wasm/settings.cpp
++++ b/src/wasm/settings.cpp
+@@ -10,6 +10,7 @@
+ 
+ #include "wx/log.h"
+ #include "wx/settings.h"
++#include "wx/gdicmn.h"
+ 
+ #ifndef WX_PRECOMP
+ #endif
+@@ -152,10 +153,18 @@ wxFont wxSystemSettingsNative::GetFont(wxSystemFont WXUNUSED(index))
+     return gs_fontDefault;
+ }
+ 
+-int wxSystemSettingsNative::GetMetric(wxSystemMetric WXUNUSED(index), const wxWindow* WXUNUSED(win))
++int wxSystemSettingsNative::GetMetric(wxSystemMetric index, const wxWindow* WXUNUSED(win))
+ {
+-    // TODO: implement
+-    return 0;
++    switch (index)
++    {
++        case wxSYS_SCREEN_X:
++            return wxGetDisplaySize().x;
++        case wxSYS_SCREEN_Y:
++            return wxGetDisplaySize().y;
++        default:
++            // TODO: implement
++            return 0;
++    }
+ }
+ 
+ bool wxSystemSettingsNative::HasFeature(wxSystemFeature index)
+diff --git a/src/wasm/slider.cpp b/src/wasm/slider.cpp
+index 87a962f..4d94e50 100644
+--- a/src/wasm/slider.cpp
++++ b/src/wasm/slider.cpp
+@@ -54,7 +54,9 @@ bool wxSlider::Create(wxWindow *parent,
+     if (!wxControl::Create(parent, id, pos, size, style, validator, name))
+         return false;
+ 
+-    WasmCreateDomNode("slider");
++    WasmCreateDomNode("slider", HasFlag(wxSL_VERTICAL)
++                                    ? (HasFlag(wxSL_INVERSE) ? "vertical-inverse" : "vertical")
++                                    : (HasFlag(wxSL_INVERSE) ? "horizontal-inverse" : "horizontal"));
+ 
+     // the overrides below push range/value to the <input type="range">;
+     // the range must be set first so the browser doesn't clamp the value
+@@ -127,6 +129,13 @@ int wxSlider::GetThumbLength() const
+     return m_thumbLength;
+ }
+ 
++void wxSlider::WasmSendScrollEvent(wxEventType type)
++{
++    wxScrollEvent event(type, GetId(), m_value, HasFlag(wxSL_VERTICAL) ? wxVERTICAL : wxHORIZONTAL);
++    event.SetEventObject(this);
++    HandleWindowEvent(event);
++}
++
+ void wxSlider::OnDomEvent(wxDomEventKind kind)
+ {
+     if (kind == wxDOM_EVENT_INPUT)
+@@ -135,13 +144,20 @@ void wxSlider::OnDomEvent(wxDomEventKind kind)
+         // like any port does for user changes.
+         m_value = wxDomGetIntValue(WasmGetDomId());
+ 
++        WasmSendScrollEvent(wxEVT_SCROLL_THUMBTRACK);
++
+         wxCommandEvent event(wxEVT_SLIDER, GetId());
+         event.SetInt(m_value);
+         event.SetEventObject(this);
+         HandleWindowEvent(event);
+ 
+-        // TODO(dom-phase-3): also fire the wxScrollEvent family
+-        // (wxEVT_SCROLL_THUMBTRACK/THUMBRELEASE/CHANGED).
++        return;
++    }
++
++    if (kind == wxDOM_EVENT_CHANGE)
++    {
++        WasmSendScrollEvent(wxEVT_SCROLL_THUMBRELEASE);
++        WasmSendScrollEvent(wxEVT_SCROLL_CHANGED);
+         return;
+     }
+ 
+diff --git a/src/wasm/stattext.cpp b/src/wasm/stattext.cpp
+index f507434..f2789b9 100644
+--- a/src/wasm/stattext.cpp
++++ b/src/wasm/stattext.cpp
+@@ -77,6 +77,15 @@ void wxStaticText::SetLabel(const wxString& label)
+     AutoResizeIfNecessary();
+ }
+ 
++// An empty label still takes up a line, as in the other ports
++wxSize wxStaticText::DoGetBestSize() const
++{
++    wxSize best = wxControl::DoGetBestSize();
++    if (best.y < GetCharHeight())
++        best.y = GetCharHeight();
++    return best;
++}
++
+ wxString wxStaticText::WXGetVisibleLabel() const
+ {
+     return m_visibleLabel;
+@@ -87,7 +96,7 @@ void wxStaticText::WXSetVisibleLabel(const wxString& str)
+     m_visibleLabel = str;
+ 
+     if (WasmGetDomId())
+-        wxDomSetText(WasmGetDomId(), m_visibleLabel);
++        wxDomSetText(WasmGetDomId(), RemoveMnemonics(m_visibleLabel));
+ }
+ 
+ #endif // wxUSE_STATTEXT
+diff --git a/src/wasm/textctrl.cpp b/src/wasm/textctrl.cpp
+index 0c35708..e9f9cfd 100644
+--- a/src/wasm/textctrl.cpp
++++ b/src/wasm/textctrl.cpp
+@@ -141,8 +141,11 @@ void wxTextCtrl::OnDomEvent(wxDomEventKind kind)
+                 wxCommandEvent event(wxEVT_TEXT_ENTER, GetId());
+                 event.SetEventObject(this);
+                 event.SetString(GetValue());
+-                HandleWindowEvent(event);
++                if (HandleWindowEvent(event))
++                    return;
+             }
++            if (!(GetWindowStyle() & wxTE_MULTILINE))
++                wxWasmActivateDefaultButton(this);
+             return;
+ 
+         default:
+@@ -252,6 +255,14 @@ bool wxTextCtrl::PositionToXY(long pos, long *x, long *y) const
+     return true;
+ }
+ 
++wxSize wxTextCtrl::DoGetSizeFromTextSize(int xlen, int ylen) const
++{
++    // Padding and borders of the <input>, and room for the caret after the text
++    // (GetBestSize() may be overridden to call this function)
++    const wxSize best = wxControl::DoGetBestSize();
++    return wxSize(xlen > 0 ? xlen + 10 : best.x, ylen > 0 ? ylen + 8 : best.y);
++}
++
+ void wxTextCtrl::ShowPosition(long WXUNUSED(pos))
+ {
+     // TODO(dom-phase-2): scroll the DOM element to make the position visible.
+diff --git a/src/wasm/textentry.cpp b/src/wasm/textentry.cpp
+index 897bbd8..129aee0 100644
+--- a/src/wasm/textentry.cpp
++++ b/src/wasm/textentry.cpp
+@@ -10,6 +10,8 @@
+ #if wxUSE_TEXTCTRL || wxUSE_COMBOBOX
+ 
+ #include "wx/textentry.h"
++#include "wx/clipbrd.h"
++#include "wx/dataobj.h"
+ 
+ #include "wx/wasm/private/dom.h"
+ 
+@@ -105,24 +107,44 @@ void wxTextEntry::Remove(long from, long to)
+     m_selectionStart =
+     m_selectionEnd = -1;
+ 
+-    // TODO(dom-phase-2): mirror the new value into the DOM element.
++    if ( const int domId = WasmDomId() )
++    {
++        wxDomSetValue(domId, m_value);
++        wxDomSetSelection(domId, (int)from, (int)from);
++    }
+ 
+     NotifyTextChanged();
+ }
+ 
++// Only for fields whose keys go to wx first (see TextKeyNeedsWx in app.cpp), and for
++// programs calling these. Otherwise the browser does it.
+ void wxTextEntry::Copy()
+ {
+-    // TODO(dom-phase-2): use the (async) browser clipboard API.
++    if ( HasSelection() && wxTheClipboard->Open() )
++    {
++        wxTheClipboard->SetData(new wxTextDataObject(GetStringSelection()));
++        wxTheClipboard->Close();
++    }
+ }
+ 
+ void wxTextEntry::Cut()
+ {
+-    // TODO(dom-phase-2): use the (async) browser clipboard API.
++    if ( !HasSelection() || !IsEditable() )
++        return;
++
++    Copy();
++    WriteText(wxString());
+ }
+ 
+ void wxTextEntry::Paste()
+ {
+-    // TODO(dom-phase-2): use the (async) browser clipboard API.
++    if ( !IsEditable() || !wxTheClipboard->Open() )
++        return;
++
++    wxTextDataObject data;
++    if ( wxTheClipboard->GetData(data) )
++        WriteText(data.GetText().BeforeFirst('\n').Trim());
++    wxTheClipboard->Close();
+ }
+ 
+ void wxTextEntry::Undo()
+diff --git a/src/wasm/toolbar.cpp b/src/wasm/toolbar.cpp
+index 9c03cd5..e045725 100644
+--- a/src/wasm/toolbar.cpp
++++ b/src/wasm/toolbar.cpp
+@@ -10,6 +10,7 @@
+ #if wxUSE_TOOLBAR
+ 
+ #include "wx/toolbar.h"
++#include "wx/frame.h"
+ 
+ #include "wx/wasm/private/dom.h"
+ 
+@@ -68,7 +69,7 @@ bool wxToolBar::Create(wxWindow *parent, wxWindowID id,
+     // make sure we have either wxTB_HORIZONTAL or wxTB_VERTICAL
+     FixupStyle();
+ 
+-    WasmCreateDomNode("toolbar");
++    WasmCreateDomNode("toolbar", IsVertical() ? "vertical" : NULL);
+ 
+     return true;
+ }
+@@ -84,6 +85,11 @@ bool wxToolBar::Realize()
+     // the bar along the frame (as in src/univ/toolbar.cpp)
+     SetInitialSize(wxDefaultSize);
+ 
++    // which leaves less room for everything else
++    wxFrame *frame = wxDynamicCast(GetParent(), wxFrame);
++    if (frame && frame->GetToolBar() == this)
++        frame->SendSizeEvent();
++
+     return true;
+ }
+ 
+diff --git a/src/wasm/tooltip.cpp b/src/wasm/tooltip.cpp
+index 983059e..83d3bbb 100644
+--- a/src/wasm/tooltip.cpp
++++ b/src/wasm/tooltip.cpp
+@@ -15,6 +15,7 @@
+ #include "wx/timer.h"
+ #include "wx/utils.h"
+ #include "wx/wasm/private/dom.h"
++#include "wx/wasm/private/modal.h"
+ 
+ wxIMPLEMENT_ABSTRACT_CLASS(wxToolTip, wxObject);
+ 
+@@ -57,7 +58,7 @@ public:
+     virtual void Notify() wxOVERRIDE
+     {
+         wxWindow *win = FindTooltipWindow(gs_hoverWindow);
+-        if ( !win )
++        if ( !win || wxWasmIsBlockedByModal(win) )
+             return;
+ 
+         const wxString text = win->GetToolTipText();
+diff --git a/src/wasm/toplevel.cpp b/src/wasm/toplevel.cpp
+index 9c59a62..ba8d99c 100644
+--- a/src/wasm/toplevel.cpp
++++ b/src/wasm/toplevel.cpp
+@@ -205,6 +205,10 @@ void wxTopLevelWindowWasm::SetIcons(const wxIconBundle& icons)
+ {
+     wxTopLevelWindowBase::SetIcons(icons);
+ 
++    // The browser tab stands for the main window, a dialog has no icon to show.
++    if (!IsMainFrame())
++        return;
++
+     wxSize size = wxContentScaleFactor() >= 1.5 ? wxSize(32, 32) : wxSize(16, 16);
+ 
+     wxIcon icon = icons.GetIcon(size, wxIconBundle::FALLBACK_NEAREST_LARGER);
+@@ -435,6 +439,43 @@ bool wxWasmWindowHostsGLCanvas(wxWindow* win)
+     return wxWindowTreeHasClass(win, wxClassInfo::FindClass(wxT("wxGLCanvas")));
+ }
+ 
++// Shrink a window which is larger than the page: its buttons couldn't be reached.
++void wxWasmFitToPage(wxTopLevelWindow* win)
++{
++    const wxSize screen = wxGetDisplaySize();
++    wxSize size = win->GetSize();
++    if (size.x <= screen.x && size.y <= screen.y)
++        return;
++
++    wxSize smallest = win->GetMinSize();
++    smallest.DecTo(screen);
++    win->SetMinSize(smallest);
++    size.DecTo(screen);
++    win->SetSize(size);
++    win->Layout();
++}
++
++// The page became smaller or larger
++void wxWasmKeepWindowsOnPage()
++{
++    const wxSize screen = wxGetDisplaySize();
++    for (wxWindowList::iterator it = wxTopLevelWindows.begin();
++         it != wxTopLevelWindows.end(); ++it)
++    {
++        wxTopLevelWindow* win = wxDynamicCast(*it, wxTopLevelWindow);
++        if (!win || win->IsMainFrame() || !win->IsShown())
++            continue;
++        wxWasmFitToPage(win);
++        const wxPoint pos = win->GetPosition();
++        const wxSize size = win->GetSize();
++        const wxPoint inside(wxMax(0, wxMin(pos.x, screen.x - size.x)),
++                             wxMax(0, wxMin(pos.y, screen.y - size.y)));
++        if (inside != pos)
++            win->Move(inside);
++        win->Refresh();
++    }
++}
++
+ extern "C"
+ {
+ 
+@@ -446,7 +487,14 @@ void EMSCRIPTEN_KEEPALIVE wx_window_move(int cssId, int x, int y)
+ {
+     wxTopLevelWindow* win = wxFindTopLevelByCSSId(cssId);
+     if (win && !win->IsMainFrame())
++    {
++        // Part of the title bar has to stay on the page, there is no other way
++        // to get a window back
++        const wxSize screen = wxGetDisplaySize();
++        x = wxMax(60 - win->GetSize().x, wxMin(x, screen.x - 60));
++        y = wxMax(0, wxMin(y, screen.y - TITLE_BAR_HEIGHT));
+         win->Move(x, y);
++    }
+ }
+ 
+ // Close a non-main top-level window via wxEVT_CLOSE (-> the frame's
+@@ -472,7 +520,15 @@ void EMSCRIPTEN_KEEPALIVE wx_window_resize(int cssId, int x, int y, int width, i
+     wxTopLevelWindow* win = wxFindTopLevelByCSSId(cssId);
+     if (win && !win->IsMainFrame())
+     {
+-        win->SetSize(x, y, width, height);
++        // Keep to the limits of the window. When its left edge is the one being
++        // dragged, the right one stays where it is.
++        wxSize size(width, height);
++        size.IncTo(win->GetMinSize());
++        size.DecToIfSpecified(win->GetMaxSize());
++        if (x != win->GetPosition().x)
++            x += width - size.x;
++
++        win->SetSize(x, y, size.x, size.y);
+ 
+         // The JS resize reassigned (and thus CLEARED) the window's 2D canvas, so the
+         // whole window must repaint — not just the strip SetSize invalidated. And
+diff --git a/src/wasm/window.cpp b/src/wasm/window.cpp
+index 076f0d0..416edd9 100644
+--- a/src/wasm/window.cpp
++++ b/src/wasm/window.cpp
+@@ -11,6 +11,7 @@
+ #include <vector>
+ 
+ #include "wx/window.h"
++#include "wx/button.h"
+ #include "wx/popupwin.h"
+ 
+ #include "wx/app.h"
+@@ -516,6 +517,7 @@ bool wxWindowWasm::WasmCreateDomNode(const char *tag, const char *typeAttr)
+     wxDomRegisterWindow(m_domId, this);
+ 
+     wxDomSetFont(m_domId, GetFont().GetNativeFontInfoDesc());
++    UpdateDomColours();
+     wxDomSetEnabled(m_domId, IsEnabled());
+     wxDomSetShown(m_domId, IsShownOnScreen());
+     UpdateDomGeometry();
+@@ -582,6 +584,8 @@ void wxWindowWasm::UpdateDomGeometryRecursive(const wxRect *ancestorClip)
+     const wxPoint pos = GetScreenPosition() - GetClientAreaOrigin()
+                         - tlw->GetScreenPosition();
+ 
++    WasmUpdateElementRect();
++
+     if ( m_domId )
+     {
+         // Element is absolutely positioned inside the TLW container div.
+@@ -680,21 +684,38 @@ bool wxWindowWasm::WasmSendDomCharHook(int keyCode)
+     return handled && !hook.IsNextEventAllowed();
+ }
+ 
++// For keys the browser has no use for in the control
++void wxWindowWasm::WasmSendDomKey(int keyCode)
++{
++    if ( WasmSendDomCharHook(keyCode) )
++        return;
++    wxKeyEvent event(wxEVT_CHAR);
++    event.m_keyCode = keyCode;
++    event.SetEventObject(this);
++    event.SetId(GetId());
++    HandleWindowEvent(event);
++}
++
+ void wxWindowWasm::OnDomEvent(wxDomEventKind kind)
+ {
+     switch ( kind )
+     {
++        case wxDOM_EVENT_ENTER:
++            if ( !WasmSendDomCharHook(WXK_RETURN) )
++                wxWasmActivateDefaultButton(this);
++            break;
++
+         case wxDOM_EVENT_KEY_UP:
+-            WasmSendDomCharHook(WXK_UP);
++            WasmSendDomKey(WXK_UP);
+             break;
+         case wxDOM_EVENT_KEY_DOWN:
+-            WasmSendDomCharHook(WXK_DOWN);
++            WasmSendDomKey(WXK_DOWN);
+             break;
+         case wxDOM_EVENT_KEY_PAGEUP:
+-            WasmSendDomCharHook(WXK_PAGEUP);
++            WasmSendDomKey(WXK_PAGEUP);
+             break;
+         case wxDOM_EVENT_KEY_PAGEDOWN:
+-            WasmSendDomCharHook(WXK_PAGEDOWN);
++            WasmSendDomKey(WXK_PAGEDOWN);
+             break;
+ 
+         case wxDOM_EVENT_FOCUSIN:
+@@ -717,6 +738,15 @@ void wxWindowWasm::OnDomEvent(wxDomEventKind kind)
+                 SetFocus();
+             break;
+ 
++        case wxDOM_EVENT_FOCUSIN_USER:
++            // The browser may be ahead: by now the user can have clicked into
++            // another control. The keys typed here before that come next, so this
++            // one still has to get the focus, and the browser's stays where it is.
++            // (wxDomFocus() sees to that)
++            if ( gs_focusWindow != this && CanAcceptFocus() && IsShownOnScreen() )
++                SetFocus();
++            break;
++
+         case wxDOM_EVENT_SCROLL:
+         {
+             // A built-in scrollbar gutter dragged: discriminate which one by
+@@ -1433,6 +1463,12 @@ void wxWindowWasm::UpdateChildrenDOMVisibility()
+     }
+ }
+ 
++wxWindow *wxWasmGetFocusChoice(wxWindowWasm *tlw)
++{
++    std::map<wxWindowWasm *, wxWindowWasm *>::iterator it = gs_lastFocusedChild.find(tlw);
++    return it == gs_lastFocusedChild.end() ? NULL : static_cast<wxWindow *>(it->second);
++}
++
+ void wxWindowWasm::SetFocus()
+ {
+     // P-4: focusing a top-level window means focusing one of its children — the one that
+@@ -1468,6 +1504,18 @@ void wxWindowWasm::SetFocus()
+         }
+     }
+ 
++    // A dialog usually chooses which of its controls gets the focus before it
++    // is shown; remember that until then
++    if ( !IsTopLevel() && !IsShownOnScreen() && AcceptsFocus() )
++    {
++        wxWindowWasm *tlw = wxWasmTopLevelOf(this);
++        // CreateButtonSizer() chooses the default button, whatever the dialog wants
++        if ( tlw && !tlw->IsShown() &&
++             !( wxDynamicCast(this, wxButton) && gs_lastFocusedChild.count(tlw) ) )
++            gs_lastFocusedChild[tlw] = this;
++        return;
++    }
++
+     if ( gs_focusWindow == this || !CanAcceptFocus() )
+         return; // nothing to do, focused already
+ 
+@@ -1724,6 +1772,35 @@ bool wxWindowWasm::SetFont(const wxFont& font)
+     return true;
+ }
+ 
++void wxWindowWasm::UpdateDomColours()
++{
++    if (!m_domId || (!m_hasFgCol && !m_hasBgCol && !m_domHasColours))
++        return;
++
++    wxDomSetColours(m_domId,
++                    m_hasFgCol ? m_foregroundColour.GetAsString(wxC2S_CSS_SYNTAX) : wxString(),
++                    m_hasBgCol ? m_backgroundColour.GetAsString(wxC2S_CSS_SYNTAX) : wxString());
++    m_domHasColours = m_hasFgCol || m_hasBgCol;
++}
++
++bool wxWindowWasm::SetForegroundColour(const wxColour& colour)
++{
++    if (!wxWindowBase::SetForegroundColour(colour))
++        return false;
++
++    UpdateDomColours();
++    return true;
++}
++
++bool wxWindowWasm::SetBackgroundColour(const wxColour& colour)
++{
++    if (!wxWindowBase::SetBackgroundColour(colour))
++        return false;
++
++    UpdateDomColours();
++    return true;
++}
++
+ bool wxWindowWasm::SetCursor(const wxCursor &cursor)
+ {
+     if (!wxWindowBase::SetCursor(cursor))
+@@ -1951,6 +2028,14 @@ void wxWindowWasm::DoSetSize(int x, int y,
+         event.SetEventObject(this);
+         HandleWindowEvent(event);
+     }
++    else if (sizeFlags & wxSIZE_FORCE_EVENT)
++    {
++        // Sizers rely on this to have a window lay out its children again when
++        // only their requirements have changed, as in the other ports
++        wxSizeEvent event(wxSize(width, height), GetId());
++        event.SetEventObject(this);
++        HandleWindowEvent(event);
++    }
+ }
+ 
+ void wxWindowWasm::DoSetClientSize(int width, int height)
+@@ -2018,6 +2103,10 @@ void wxWindowWasm::DoEnable(bool enable)
+     if (!enable && HasFocus())
+     {
+         KillFocus();
++        // Without any focus the keys, such as Escape, wouldn't get to the dialog
++        wxWindowWasm *tlw = wxWasmTopLevelOf(this);
++        if (tlw && tlw != this && tlw->IsShown())
++            tlw->wxWindowWasm::SetFocus();
+     }
+ 
+     if (m_domId)

@@ -1,0 +1,10 @@
+/tools/
+/third_party/
+/build/
+/dist/
+node_modules/
+/test-results/
+/tests/media/clip.mkv
+/tests/media/stereo.flac
+/tests/media/large.mkv
+.cloudflare/

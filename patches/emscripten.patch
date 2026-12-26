@@ -1,0 +1,51 @@
+--- a/system/lib/wasmfs/syscalls.cpp
++++ b/system/lib/wasmfs/syscalls.cpp
+@@ -1052,10 +1052,15 @@
+     return -EXDEV;
+   }
+ 
+-  // Check that oldDir is not an ancestor of newDir.
+-  for (auto curr = newParent; curr != root; curr = curr->locked().getParent()) {
+-    if (curr == oldFile) {
+-      return -EINVAL;
++  // Check that oldDir is not an ancestor of newDir. Only a directory can be.
++  // Skipping this for files matters: it locks parents while holding the lock of
++  // their child, the reverse of a path lookup, and the two can deadlock.
++  if (oldFile->is<Directory>()) {
++    for (auto curr = newParent; curr != root;
++         curr = curr->locked().getParent()) {
++      if (curr == oldFile) {
++        return -EINVAL;
++      }
+     }
+   }
+ 
+--- a/system/lib/wasmfs/js_api.cpp
++++ b/system/lib/wasmfs/js_api.cpp
+@@ -99,8 +99,12 @@
+     abort();
+   }
+ 
+-  auto offset = lockedFile.getSize();
+-  auto result = lockedFile.write(data, data_size, offset);
++  // Replace what is there, as FS.writeFile does without WasmFS.
++  err = lockedFile.setSize(0);
++  if (err < 0) {
++    return 0;
++  }
++  auto result = lockedFile.write(data, data_size, 0);
+   if (result != __WASI_ERRNO_SUCCESS) {
+     return 0;
+   }
+--- a/src/lib/libwasmfs.js
++++ b/src/lib/libwasmfs.js
+@@ -261,7 +261,8 @@
+           blksize: {{{ makeGetValue('statBuf', C_STRUCTS.stat.st_blksize, 'i32') }}},
+           blocks: {{{ makeGetValue('statBuf', C_STRUCTS.stat.st_blocks, 'i32') }}},
+           atime: {{{ makeGetValue('statBuf', C_STRUCTS.stat.st_atim.tv_sec, 'i53') }}},
+-          mtime: {{{ makeGetValue('statBuf', C_STRUCTS.stat.st_mtim.tv_sec, 'i53') }}},
++          mtime: {{{ makeGetValue('statBuf', C_STRUCTS.stat.st_mtim.tv_sec, 'i53') }}} * 1000 +
++                 {{{ makeGetValue('statBuf', C_STRUCTS.stat.st_mtim.tv_nsec, 'i32') }}} / 1e6,
+           ctime: {{{ makeGetValue('statBuf', C_STRUCTS.stat.st_ctim.tv_sec, 'i53') }}},
+           ino: {{{ makeGetValue('statBuf', C_STRUCTS.stat.st_ino, 'u53') }}}
+       }

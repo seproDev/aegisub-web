@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Aegisub</title>
+<link rel="icon" href="icon.svg">
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #f0f0f0; font: 13px system-ui, sans-serif; color: #222; }
+  body { position: fixed; inset: 0; overflow: clip; user-select: none; }
+  #status { position: fixed; inset: 0; display: grid; place-content: center; justify-items: center; gap: 14px; z-index: 100000; background: #f0f0f0; text-align: center; }
+  #status[hidden] { display: none; }
+  #status img { width: 64px; }
+  #status p { margin: 0; max-width: 46ch; line-height: 1.5; }
+  #status progress { width: 240px; }
+  #status button { font: inherit; padding: 6px 16px; }
+  #toast { position: fixed; right: 16px; bottom: 34px; padding: 8px 14px; border-radius: 6px; background: #222; color: #fff; opacity: 0; transition: opacity .2s; pointer-events: none; z-index: 100001; }
+  #toast.shown { opacity: 1; }
+  #question { position: fixed; right: 16px; bottom: 34px; display: flex; align-items: center; gap: 8px; padding: 8px 14px; border-radius: 6px; background: #222; color: #fff; z-index: 100001; }
+  #question[hidden] { display: none; }
+  #question span { max-width: 60ch; margin-right: 6px; }
+  #question button { font: inherit; padding: 4px 10px; white-space: nowrap; }
+  body.dropping::after { content: "Drop subtitles, video, audio, fonts or automation scripts"; position: fixed; inset: 12px; display: grid; place-content: center; border: 2px dashed #1a6fd4; border-radius: 10px; background: #e8f1fce0; font-size: 18px; color: #124a8c; pointer-events: none; z-index: 100002; }
+</style>
+</head>
+<body>
+<div id="main-window"></div>
+<div id="window-container"></div>
+<div id="status" role="status">
+  <img src="icon.svg" alt="">
+  <p>Loading Aegisub…</p>
+  <progress max="1"></progress>
+</div>
+<div id="toast" role="status"></div>
+<div id="question" role="status" hidden><span></span><button></button><button>Not now</button></div>
+<script src="page.js" onerror="document.querySelector('#status p').textContent = 'Loading Aegisub failed. Reload the page in a minute.'"></script>
+</body>
+</html>
