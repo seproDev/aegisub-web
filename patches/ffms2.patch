@@ -29,7 +29,7 @@ index 3045082..a5b4b7d 100644
              LocalFrame.Data[i] = SWSFrameData[i];
              LocalFrame.Linesize[i] = SWSFrameLinesize[i];
 diff --git a/src/core/videoutils.cpp b/src/core/videoutils.cpp
-index 4b5b1fd..82e7d6c 100644
+index 4b5b1fd..dc428ef 100644
 --- a/src/core/videoutils.cpp
 +++ b/src/core/videoutils.cpp
 @@ -51,6 +51,8 @@ SwsContext *GetSwsContext(int SrcW, int SrcH, AVPixelFormat SrcFormat, int SrcCo
@@ -41,3 +41,16 @@ index 4b5b1fd..82e7d6c 100644
  
      sws_setColorspaceDetails(Context,
          sws_getCoefficients(SrcColorSpace), SrcRange,
+@@ -62,6 +64,12 @@ SwsContext *GetSwsContext(int SrcW, int SrcH, AVPixelFormat SrcFormat, int SrcCo
+         return nullptr;
+     }
+ 
++    // Every thread has a context of its own, which only exists now and starts with the default matrix
++    sws_setColorspaceDetails(Context,
++        sws_getCoefficients(SrcColorSpace), SrcRange,
++        sws_getCoefficients(DstColorSpace), DstRange,
++        0, 1 << 16, 1 << 16);
++
+     return Context;
+ }
+ 

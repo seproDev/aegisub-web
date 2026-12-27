@@ -203,7 +203,7 @@ test('shows the video when it is opened from the menu', async ({ app }) => {
     return [1 / 12, 3 / 12, 7 / 12].map((x) => {
       const p = new Uint8Array(4);
       gl.readPixels(canvas.width * x, canvas.height / 3, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, p);
-      return [...p.slice(0, 3)].map((v) => (v > 128 ? 1 : 0)).join('');
+      return [...p.slice(0, 3)].map((v) => (v > 245 ? 1 : v < 10 ? 0 : `(${v})`)).join(''); // off by 20 with the wrong matrix
     }).join(' ') + ' ' + (canvas.getBoundingClientRect().width > 300);
     });
   };
