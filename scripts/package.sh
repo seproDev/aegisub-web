@@ -43,7 +43,7 @@ for dir in "$D"/usr/share/locale/*; do
 done
 
 (cd "$ROOT/dist" && "$EMSDK/upstream/emscripten/tools/file_packager" data.data --preload "$D@/" --js-output=data.js --no-node 2>/dev/null)
-cp "$APP"/aegisub.{js,wasm} "$ROOT/web"/{*.html,*.js,_headers} "$ROOT/dist/"
+cp "$APP"/aegisub.{js,wasm} "$ROOT/web"/{*.html,*.js,_headers,robots.txt} "$ROOT/dist/"
 cp "$A/packages/desktop/scalable/aegisub.svg" "$ROOT/dist/icon.svg"
 
 # See page.js
